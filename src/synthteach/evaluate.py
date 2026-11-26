@@ -32,7 +32,7 @@ from . import features as F
 from .decompose import CHANGES, Breakdown, Part, check
 from .edits import Change, Edit
 from .fxp import SurgePatch
-from .knobs import KNOBS, PatchState, no_echo_without_space, parse_patch
+from .knobs import KNOBS, OSC_DEFAULT_TAGS, OSC_KNOB_TYPE, PatchState, no_echo_without_space, parse_patch
 
 RUNS = Path("data/runs")
 OUT = Path("data/baselines")
@@ -43,6 +43,8 @@ def load_examples(runs: list[str]) -> list[dict]:
     """Dataset examples (audible, request written and checked: check == match) of the given runs."""
     out = []
     for run in runs:
+        if not (RUNS / run / "examples.jsonl").exists():  # a listed run not generated yet
+            continue
         for r in map(json.loads, (RUNS / run / "examples.jsonl").open()):
             if r.get("kept") and r.get("request") and r.get("check") == "match":
                 r["_run"] = run
@@ -96,7 +98,16 @@ def validate(pred: list[tuple[str, float]], st: PatchState) -> tuple[list[Change
             return [], f"{p} out of range"
         if p.startswith("fx_") and p not in st.values:  # that slot does not hold that effect type
             return [], f"{p}: no such effect in the patch"
+        if k.unit == "osc_type" and round(new) != st.v(p) and round(new) not in OSC_DEFAULT_TAGS:
+            return [], f"{p}: can't switch to that type"
         out[p] = Change(p, st.v(p), float(round(new)) if k.is_int else float(new))
+    # a type-specific oscillator setting must belong to the oscillator's type after the edit
+    for p in out:
+        if p in OSC_KNOB_TYPE:
+            i, t = OSC_KNOB_TYPE[p]
+            sw = out.get(f"a_osc{i}_type")
+            if t != (int(sw.new) if sw else st.osc_type(i)):
+                return [], f"{p}: osc {i} is not that type"
     return list(out.values()), ""
 
 

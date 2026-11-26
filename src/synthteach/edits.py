@@ -16,6 +16,9 @@ v3 (default for new runs, 2026-11-23) adds ~235 knobs (Knob.extra): each oscilla
 ring mod, low cut / filter feedback / balance / pre-filter gain, noise color, character, stereo width, envelope
 curves and modes, LFO envelopes / deform / phase / polarity and the scene LFOs; and blocks osc, fm, filter_extra,
 drive. Older mixes never touch them (checked: v2 gives identical edits), and neighbour search ignores them.
+types / v4 (2026-11-26) add type switches as transplant blocks: osc_type (B's oscillator type, Classic / Sine /
+Modern, with B's settings of it) and filter_type (B's filter type: LP / HP / BP / notch, on or off). v3 and older
+mixes never make them (checked: identical edits before and after).
 Both directions are generated so inverse edits exist.
 """
 from __future__ import annotations
@@ -25,8 +28,9 @@ import random
 from dataclasses import asdict, dataclass, replace
 
 from .fxp import SurgePatch
-from .knobs import (FILTER_TYPES, FX_KEY, FX_PARAMS, FX_SLOTS, KNOBS, LFO_SOURCES, MOD_TARGETS, SEND_LEVEL,
-                    LFO_ENV, OSC_PARAMS, UNISON_OSC_TYPES, WS_TYPES, PatchState, knob_vector, mod_knob, osc_knob)
+from .knobs import (FILTER_TYPES, FX_KEY, FX_PARAMS, FX_SLOTS, KNOBS, LFO_SOURCES, MOD_TARGETS, OSC_DEFAULT_TAGS,
+                    SEND_LEVEL, LFO_ENV, OSC_PARAMS, UNISON_OSC_TYPES, WS_TYPES, PatchState, knob_vector, mod_knob,
+                    osc_default, osc_knob, switch_osc_type)
 
 AMOUNTS = {"small": 0.10, "medium": 0.25, "large": 0.50}
 MOVE_SCALES = {"small": 0.5, "medium": 1.0, "large": 2.0}
@@ -56,9 +60,15 @@ class Edit:
     module: str = ""       # for transplant edits: which block was copied (filter, amp_env, unison, lfo, fx_<type>)
 
     def apply(self, patch: SurgePatch) -> SurgePatch:
-        for c in self.changes:
+        # Oscillator type switches first: they reset that oscillator's settings to the new type's defaults
+        # (knobs.switch_osc_type), which the edit's own changes for the new type then set. Stable sort: edits
+        # without a type switch apply in their own order, as before.
+        is_switch = lambda c: c.param in KNOBS and KNOBS[c.param].unit == "osc_type"
+        for c in sorted(self.changes, key=lambda c: not is_switch(c)):
             k = KNOBS.get(c.param)
-            if k is not None and k.route:  # modulation depth
+            if is_switch(c):
+                patch = switch_osc_type(patch, int(c.param[5]), int(round(c.new)))
+            elif k is not None and k.route:  # modulation depth
                 patch = patch.set_route(k.route[1], k.route[0], c.new)
             else:  # effect knobs may set several XML params (e.g. delay time left + right)
                 for x in (k.xml_params if k else (c.param,)):
@@ -235,14 +245,24 @@ def lfo_edit(st: PatchState, rng: random.Random) -> Edit | None:
 # ---------------------------------------------------------------- module transplant
 MIN_STEP = 0.02  # normalized (0..1 of the knob's range) change below which a copied knob counts as unchanged
 MODULE_WEIGHTS = {"filter": 3, "amp_env": 2, "unison": 2, "lfo": 3, "fx": 3, "drive": 3,
-                  "osc": 3, "fm": 2, "filter_extra": 2}
+                  "osc": 3, "fm": 2, "filter_extra": 2,
+                  # osc_type x2: fewer patches offer it than filter_type (2 filters, often off), and at 3 / 3 it
+                  # came out at 23% of type edits (200 train patches, 2026-11-26)
+                  "osc_type": 6, "filter_type": 3}
 MODULE_FAMILY = {"filter": "filter", "amp_env": "envelope", "unison": "oscillator", "lfo": "modulation",
-                 "fx": "effects", "drive": "drive", "osc": "oscillator", "fm": "oscillator", "filter_extra": "filter"}
+                 "fx": "effects", "drive": "drive", "osc": "oscillator", "fm": "oscillator", "filter_extra": "filter",
+                 "osc_type": "oscillator", "filter_type": "filter"}
 # Blocks offered unless asked for: the drive block came later (2026-11-23) and is left out by default so runs
 # made before it (v2) keep producing the same kinds of edits when resumed.
 DEFAULT_KINDS = ("filter", "amp_env", "unison", "lfo", "fx")
 ALL_KINDS = DEFAULT_KINDS + ("drive", "osc", "fm", "filter_extra")  # v3
-SINGLE_OK = {"drive", "osc", "fm", "filter_extra"}  # blocks where one changed knob is already a designer's move
+# 2026-11-26: oscillator / filter type switches, only in the "types" and v4 mixes (v3 and older never make them).
+TYPE_KINDS = ("osc_type", "filter_type")
+OPT_IN_KINDS = ("drive",) + TYPE_KINDS  # transplant blocks offered only when asked for by name (`module`)
+SINGLE_OK = {"drive", "osc", "fm", "filter_extra", "osc_type", "filter_type"}  # one changed knob is already a designer's move
+# filter types a switch may go from / to: off, and the low-pass, high-pass, band-pass and notch types (not the
+# FX types: comb, sample & hold, allpass, multi), whose cutoff / resonance mean the usual thing
+FILTER_SWITCH = {t for t, n in enumerate(FILTER_TYPES) if n.split()[0] in ("Off", "LP", "HP", "BP", "N")}
 ENV_EXTRA = ("attack_shape", "decay_shape", "release_shape", "mode")
 LFO_EXTRA = LFO_ENV + ("deform", "phase", "unipolar")
 
@@ -414,6 +434,49 @@ def _lfo_blocks(st: PatchState, other: PatchState, extra: bool = False) -> list[
     return out
 
 
+def _osc_type_blocks(st: PatchState, other: PatchState) -> list[list[Change]]:
+    """B's oscillator type on A (a switch target: Classic, Sine or Modern), with B's settings of that type where
+    they differ from the type's defaults (the switch starts from those, see knobs.switch_osc_type). One block per
+    oscillator both patches play with different types. Skipped when A modulates that oscillator's settings (the
+    routings would land on another type's settings) or A's oscillator is Audio In."""
+    out = []
+    for i in (1, 2, 3):
+        ta, tb = st.osc_type(i), other.osc_type(i)
+        if ta == tb or tb not in OSC_DEFAULT_TAGS or ta == 4 or not (st.osc_on(i) and other.osc_on(i)):
+            continue
+        if any(m.target.startswith(f"a_osc{i}_param") for m in st.mods):
+            continue
+        ch = [Change(f"a_osc{i}_type", float(ta), float(tb))]
+        for key, idx, *_ in OSC_PARAMS.get(tb, []):
+            k = KNOBS[osc_knob(i, tb, key)]
+            d, new = osc_default(tb, idx), other.v(k.param)
+            if abs(k.norm(new) - k.norm(d)) >= MIN_STEP:
+                ch.append(Change(k.param, d, new))
+        out.append(ch)
+    return out
+
+
+def _filter_type_blocks(st: PatchState, other: PatchState) -> list[list[Change]]:
+    """B's filter type on A, per filter whose type differs (both in FILTER_SWITCH): turns the filter off (B has
+    none there), or gives it B's type with B's subtype, cutoff, resonance and env amount (their meaning depends on
+    the type), plus B's filter envelope when the filter envelope is used after the edit (as in _filter_block).
+    Turning on a filter A doesn't use is included: that is a designer's choice too."""
+    out = []
+    for f in (1, 2):
+        ta, tb = int(st.v(f"a_filter{f}_type")), int(other.v(f"a_filter{f}_type"))
+        if ta == tb or ta not in FILTER_SWITCH or tb not in FILTER_SWITCH:
+            continue
+        ch = [Change(f"a_filter{f}_type", float(ta), float(tb))]
+        if tb != 0:
+            ch += _copy(st, other, [f"a_filter{f}_subtype"])
+            ch += _copy(st, other, [f"a_filter{f}_{p}" for p in ("cutoff", "resonance", "envmod")])
+            env_after = any(m.source == 16 for m in st.mods) or other.v(f"a_filter{f}_envmod") != 0
+            if env_after and other.active["a_env2_attack"]:
+                ch += _copy(st, other, [f"a_env2_{p}" for p in ("attack", "decay", "sustain", "release")])
+        out.append(ch)
+    return out
+
+
 def _fx_blocks(st: PatchState, other: PatchState) -> list[tuple[str, list[Change]]]:
     """For each effect A has, B's settings of the same effect type (same slot if B has it there).
     EQ is skipped: its gains without its band frequencies (not knobs) don't carry B's curve."""
@@ -448,6 +511,9 @@ def module_blocks(st: PatchState, other: PatchState, kinds: tuple[str, ...] = DE
     for k, fn in (("drive", _drive_block), ("osc", _osc_block), ("fm", _fm_block), ("filter_extra", _filter_extra_block)):
         if k in kinds:
             blocks.append((k, fn(st, other)))
+    for k, fn in (("osc_type", _osc_type_blocks), ("filter_type", _filter_type_blocks)):
+        if k in kinds:
+            blocks += [(k, c) for c in fn(st, other)]
     kind = lambda m: "fx" if m.startswith("fx_") else m
     return [(m, c) for m, c in blocks if kind(m) in kinds and len(c) >= (1 if m in SINGLE_OK else 2)]
 
@@ -512,7 +578,7 @@ def transplant_edit(st: PatchState, pool: list[PatchState], rng: random.Random, 
     stands out in that many, fewer are copied. `module`: only these kinds or exact blocks (e.g. ("drive",
     "fx_distortion")); asking for "drive" is what makes the drive block available."""
     wanted = (module,) if isinstance(module, str) else module
-    kinds = kinds or DEFAULT_KINDS + (("drive",) if wanted and "drive" in wanted else ())
+    kinds = kinds or DEFAULT_KINDS + tuple(k for k in OPT_IN_KINDS if wanted and k in wanted)
     if stats and module is None:
         dist = n_blocks_dist(stats)
         n = rng.choices(list(dist), list(dist.values()))[0]
@@ -547,9 +613,13 @@ MIXES: dict[str, dict[str, float]] = {
     "transplant": {"transplant": 1.0},                       # transplants only (previews)
     "drive": {"drive": 0.85},  # fills the drive gap of v2: waveshaper / Distortion-effect transplants (+15% random)
     "v3": {"transplant": 0.65, "pair": 0.1, "lfo": 0.05},   # v2 + the v3 knobs and blocks (MIX_OPTIONS)
+    # 2026-11-26: oscillator type (to Classic / Sine / Modern) and filter type switches, as transplants (+15% random)
+    "types": {"types": 0.85},
+    "v4": {"transplant": 0.65, "pair": 0.1, "lfo": 0.05},   # v3 + the type switches among the transplant blocks
 }
 # Per-mix options: `extra` lets random / pair / transplant edits use the v3 knobs; `kinds` = transplant blocks.
-MIX_OPTIONS: dict[str, dict] = {"v3": {"extra": True, "kinds": ALL_KINDS}}
+MIX_OPTIONS: dict[str, dict] = {"v3": {"extra": True, "kinds": ALL_KINDS},
+                                "v4": {"extra": True, "kinds": ALL_KINDS + TYPE_KINDS}}
 
 
 def make_edits(st: PatchState, pool: list[PatchState], rng: random.Random, n: int,
@@ -564,7 +634,8 @@ def make_edits(st: PatchState, pool: list[PatchState], rng: random.Random, n: in
               "lfo": (lambda: True, lambda: lfo_edit(st, rng)),
               "transplant": (lambda: bool(pool), lambda: transplant_edit(st, pool, rng, stats=block_stats,
                                                                          kinds=kinds, extra=extra)),
-              "drive": (lambda: bool(pool), lambda: transplant_edit(st, pool, rng, module=("drive", "fx_distortion")))}
+              "drive": (lambda: bool(pool), lambda: transplant_edit(st, pool, rng, module=("drive", "fx_distortion"))),
+              "types": (lambda: bool(pool), lambda: transplant_edit(st, pool, rng, module=TYPE_KINDS))}
     edits: list[Edit] = []
     seen: set[tuple] = set()
     for _ in range(n * 10):

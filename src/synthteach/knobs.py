@@ -96,6 +96,8 @@ FMT = {
     "amp_depth": lambda v: f"{v * 100:+.0f}%",
     "db_depth": lambda v: f"{v:+.1f} dB",
     "eq_gain": lambda v: f"{v:+.1f} dB",
+    "osc_type": lambda v: _pick(OSC_TYPES, v),
+    "filter_type": lambda v: _pick(FILTER_TYPES, v),
 }
 
 # ---------------------------------------------------------------- effects (scene A's view)
@@ -354,8 +356,70 @@ def _extra_knobs() -> list[Knob]:
     return k
 
 
+# ---------------------------------------------------------------- type switches (2026-11-26: "types" and v4 mixes)
+# An oscillator can be switched to Classic, Sine or Modern: the types whose settings Surge's own init templates
+# (patches_factory/Templates: Init Saw, Init Sine, Init Modern) give in full. A switch works like choosing the
+# type in Surge: the new type's settings start at these defaults, stored the way that type stores them (int or
+# float, extra attributes), then the edit's own changes for that type apply. Unison (param5, param6) is kept when
+# both types have it. Wavetable / Window are not targets (they need wavetable data the patch may not have).
+OSC_DEFAULT_TAGS: dict[int, tuple[str, ...]] = {  # type -> attributes of a_osc{i}_param0..6
+    0: ('type="2" value="0.00000000000000"', 'type="2" value="0.50000000000000" extend_range="1"',
+        'type="2" value="0.50000000000000"', 'type="2" value="0.00000000000000"',
+        'type="2" value="0.00000000000000"', 'type="2" value="0.10000000149012" extend_range="0"',
+        'type="0" value="1"'),
+    1: ('type="0" value="0"', 'type="2" value="0.00000000000000" extend_range="1" deform_type="0"',
+        'type="0" value="1"', 'type="2" value="-60.00000000000000" deactivated="1"',
+        'type="2" value="70.00000000000000" deactivated="1"',
+        'type="2" value="0.10000000149012" extend_range="0"', 'type="0" value="1"'),
+    8: ('type="2" value="1.00000000000000"', 'type="2" value="0.00000000000000" extend_range="1"',
+        'type="2" value="0.00000000000000" deform_type="0"', 'type="2" value="0.50000000000000"',
+        'type="2" value="0.00000000000000"', 'type="2" value="0.10000000149012" extend_range="0"',
+        'type="0" value="1"'),
+}
+
+
+def osc_default(t: int, idx: int) -> float:
+    """Surge's default for setting param{idx} of oscillator type t (a switch target)."""
+    return float(re.search(r'value="([^"]*)"', OSC_DEFAULT_TAGS[t][idx]).group(1))
+
+
+def switch_osc_type(patch: SurgePatch, i: int, t: int) -> SurgePatch:
+    """Oscillator i of scene A becomes type t, its settings at t's defaults (unison kept if both types have it)."""
+    old = int(patch.get(f"a_osc{i}_type"))
+    if t == old:
+        return patch
+    if t not in OSC_DEFAULT_TAGS:
+        raise ValueError(f"can't switch an oscillator to {OSC_TYPES[t] if 0 <= t < len(OSC_TYPES) else t}")
+    keep_unison = old in UNISON_OSC_TYPES and t in UNISON_OSC_TYPES
+    for idx, attrs in enumerate(OSC_DEFAULT_TAGS[t]):
+        if not (keep_unison and idx in (5, 6)):
+            patch = patch.set_tag(f"a_osc{i}_param{idx}", attrs)
+    return patch.set(f"a_osc{i}_type", t)
+
+
+def _type_knobs() -> list[Knob]:
+    """Oscillator and filter types. Not editable: random / pair / move edits never pick them (a random type is not
+    musical) and neighbour search ignores them; only the type transplants (edits.TYPE_KINDS) copy a real preset's
+    type. Never active either, so the patch texts of earlier runs stay as they were (the structured text already
+    names each oscillator's and filter's type)."""
+    osc_t = ("harmslope", "oddeven", "brightness", "richness", "fundamental")
+    flt_t = ("brightness", "tilt", "rolloff", "bass", "lowmid", "mid", "presence", "air", "resonance")
+    k = [Knob(f"a_osc{i}_type", f"Osc {i} type", "oscillator", 0, len(OSC_TYPES) - 1, "osc_type", is_int=True,
+              editable=False, targets=osc_t) for i in (1, 2, 3)]
+    for f in (1, 2):
+        k += [Knob(f"a_filter{f}_type", f"Filter {f} type", "filter", 0, len(FILTER_TYPES) - 1, "filter_type",
+                   is_int=True, editable=False, targets=flt_t),
+              Knob(f"a_filter{f}_subtype", f"Filter {f} subtype", "filter", 0, 11, "int", is_int=True,
+                   editable=False, targets=flt_t)]
+    return k
+
+
 KNOBS: dict[str, Knob] = _build_knobs()
 KNOBS.update({x.param: x for x in _extra_knobs()})
+KNOBS.update({x.param: x for x in _type_knobs()})
+# type-specific oscillator knob -> (oscillator, type), e.g. a_osc1_classic_shape -> (1, 0)
+OSC_KNOB_TYPE = {osc_knob(i, t, key): (i, t) for i in (1, 2, 3) for t, plist in OSC_PARAMS.items()
+                 for key, *_ in plist}
 
 
 # ---------------------------------------------------------------- parsed patch state

@@ -44,8 +44,9 @@ from .knobs import KNOBS
 from .text import edit_to_text, patch_to_text
 
 OUT = Path("data/learn_test")
-TRAIN_RUNS = ["train_v1", "pilot_v3", "pilot_v4", "train_v2", "train_drive", "train_v3"]
-VAL_RUNS = ["val_v1", "val_v2", "val_v3"]
+# *_types (2026-11-26): oscillator / filter type switches (edits.TYPE_KINDS)
+TRAIN_RUNS = ["train_v1", "pilot_v3", "pilot_v4", "train_v2", "train_drive", "train_v3", "train_types"]
+VAL_RUNS = ["val_v1", "val_v2", "val_v3", "val_types"]
 # Test 2 (2026-11-26): do the new train labels help? (train_v3 = v3 mix, mostly transplant edits like val; test 1 had
 # 61% multi-knob train edits but only 11 transplants vs 43/90 in val, and still output 1 knob almost always.) The train order puts the examples
 # of test 1 (2026-11-24) first, so n = len(old) is ~test 1's train set and n = all adds the new labels on top.
@@ -62,6 +63,8 @@ def load_examples(runs: list[str]) -> list[dict]:
     """Like evaluate.load_examples, but skips a half-written last line (train_v2 is still being generated)."""
     out = []
     for run in runs:
+        if not (RUNS / run / "examples.jsonl").exists():  # a listed run not generated yet
+            continue
         for line in (RUNS / run / "examples.jsonl").open():
             try:
                 r = json.loads(line)

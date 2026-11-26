@@ -125,6 +125,15 @@ class SurgePatch:
             inner += route
         return self._replace(xml=x[:open_.end()] + inner + x[close:])
 
+    def set_tag(self, param: str, attrs: str) -> "SurgePatch":
+        """Replace all attributes of the <param ...> tag (type, value, extend_range, ...) with `attrs`; its
+        children (modulation routings) stay. Used when a type switch changes what a parameter slot stores."""
+        m = re.search(rf'<{re.escape(param)}\s[^>]*?(\s*/)?>', self.xml)
+        if m is None:
+            raise KeyError(f"parameter {param!r} not in patch {self.name!r}")
+        tag = f'<{param} {attrs}{" /" if m.group(1) else ""}>'
+        return self._replace(xml=self.xml[:m.start()] + tag + self.xml[m.end():])
+
     def with_name(self, name: str) -> "SurgePatch":
         return self._replace(name=name)
 

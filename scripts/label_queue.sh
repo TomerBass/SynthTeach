@@ -2,6 +2,8 @@
 # Label the edits that wait for the LLM (drop_reason llm_quota), one run at a time, in priority order:
 # val_v3, then train before val_v2 (2026-11-25, Tomer: val has ~280 already; the next learning test needs
 # multi-knob train examples: train_v3 is the v3 mix that matches val_v3), then val_v2, then the big train_v2.
+# 2026-11-26 (Tomer): the type-switch runs (oscillator / filter type, mix "types") go right after val_v3, so they
+# get labels before learning test 2 (2026-11-28); they are small (~80 + ~240 edits waiting).
 # Safe to re-run every day: each step continues where it stopped (saves every 10 records; LLM answers are cached).
 # A run whose generator is still rendering is skipped (two writers on one examples.jsonl would clash).
 # Stops at the first "quota used up": the next run would only find the same empty quota.
@@ -11,6 +13,8 @@ export PYTHONWARNINGS=ignore PYTHONPATH=src
 PY=".venv/bin/python -u -m synthteach.pipeline"
 QUEUE=(  # name | the run's original arguments (resuming needs the same patch selection)
   "val_v3|--n-patches 159 --edits-per-patch 3 --mix v3 --seed 2 --split val --audio sample"
+  "val_types|--n-patches 50 --edits-per-patch 2 --mix types --seed 3 --split val --audio sample"
+  "train_types|--n-patches 150 --edits-per-patch 2 --mix types --seed 3 --split train --audio sample"
   "train_v3|--n-patches 600 --edits-per-patch 4 --mix v3 --seed 2 --split train --audio sample"
   "train_drive|--n-patches 400 --edits-per-patch 3 --mix drive --seed 1 --split train --audio sample"
   "val_v2|--n-patches 1000 --edits-per-patch 6 --mix v2 --split val --audio sample"
