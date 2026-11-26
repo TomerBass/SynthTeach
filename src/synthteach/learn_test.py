@@ -1,0 +1,305 @@
+"""Learning test (2026-11-24): does a small LoRA-tuned model learn from the synthetic data, before we spend weeks
+of free LLM quota labelling more of it?
+
+A small instruction model (Qwen2.5-1.5B-Instruct + LoRA) is trained on growing subsets (60 / 120 / all) of the
+finished train examples and predicts the validation edits. Training runs on a free Colab T4 (colab_train.py,
+embedded in a notebook; on the Mac's GPU it needed ~90 s per step and filled the RAM). The predictions are scored
+here with evaluate.Scorer (Surge renders) -- the same metrics as the baselines -- next to the keyword baseline
+trained on the same subset, so the learning curves compare directly.
+
+Input  = "Request: ...\\n\\n" + the patch text in the CURRENT text.py format (rebuilt from each example's saved
+         .fxp, so old and new runs look the same).
+Target = the edit lines + "Explanation: ...", in one of two formats:
+    raw    the dataset's format, Surge's internal values:   a_env1_release: -5.000 -> -3.180
+    units  the same values as the patch text shows them:    a_env1_release: 31 ms -> 110 ms
+           (the patch text says "release 31 ms", so with raw values the model must also learn each knob's
+           internal scale). Unit outputs are converted back to internal values for scoring.
+
+Pass = beats the keyword baseline and keeps improving as the training set grows.
+
+    PYTHONPATH=src .venv/bin/python -m synthteach.learn_test export        # -> data/learn_test/learn_test_colab.ipynb
+    (Colab: upload the notebook, Run all; predictions.json downloads)
+    PYTHONPATH=src .venv/bin/python -m synthteach.learn_test score [path]  # default ~/Downloads/predictions.json
+Output: data/learn_test/ (learn_data.json.gz, split.json, results.json, rows_<method>.jsonl).
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import gzip
+import json
+import math
+import random
+import re
+import time
+from collections import Counter
+from functools import lru_cache
+from pathlib import Path
+
+import numpy as np
+
+from .baselines import RANGES_FILE, Keyword, gold, load_ranges
+from .evaluate import METRICS, RUNS, Scorer, parse_edit_text, summarize
+from .knobs import KNOBS
+from .text import edit_to_text, patch_to_text
+
+OUT = Path("data/learn_test")
+TRAIN_RUNS = ["train_v1", "pilot_v3", "pilot_v4", "train_v2", "train_drive", "train_v3"]
+VAL_RUNS = ["val_v1", "val_v2", "val_v3"]
+# Test 2 (2026-11-26): do the new train labels help? (train_v3 = v3 mix, mostly transplant edits like val; test 1 had
+# 61% multi-knob train edits but only 11 transplants vs 43/90 in val, and still output 1 knob almost always.) The train order puts the examples
+# of test 1 (2026-11-24) first, so n = len(old) is ~test 1's train set and n = all adds the new labels on top.
+PREV_SPLIT = OUT / "2026-11-24" / "split.json"
+FORMATS = ["units"]  # test 1: units had lower val loss than raw at every size, same pass rate
+MODEL = "Qwen/Qwen2.5-1.5B-Instruct"
+SYSTEM = ("You edit Surge XT synth patches. Given a request and the current patch, reply with the knob changes, "
+          "one per line as 'param: old -> new', then 'Explanation:' and two sentences on what changed and what "
+          "to listen for.")
+
+
+# ------------------------------------------------------------------ data
+def load_examples(runs: list[str]) -> list[dict]:
+    """Like evaluate.load_examples, but skips a half-written last line (train_v2 is still being generated)."""
+    out = []
+    for run in runs:
+        for line in (RUNS / run / "examples.jsonl").open():
+            try:
+                r = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if r.get("kept") and r.get("request") and r.get("check") == "match":
+                r["_run"] = run
+                out.append(r)
+    return out
+
+
+def edit_units(changes: list[dict]) -> str:
+    return "\n".join(f"{c['param']}: {KNOBS[c['param']].fmt(c['old'])} -> {KNOBS[c['param']].fmt(c['new'])}"
+                     for c in changes)
+
+
+def make_io(rec: dict, scorer: Scorer, fmt: str) -> tuple[str, str]:
+    _, st = scorer.patch(rec)
+    inp = f"Request: {rec['request']}\n\n{patch_to_text(st, 'structured')}"
+    ch = rec["changes"]
+    edit = edit_to_text([(c["param"], c["old"], c["new"]) for c in ch]) if fmt == "raw" else edit_units(ch)
+    return inp, f"{edit}\n\nExplanation: {rec['explanation']}"
+
+
+# ------------------------------------------------------------------ units -> internal values
+_NUM = re.compile(r"[-+]?\d+(?:\.\d+)?")
+_SCALE = (("khz", 1e3), ("hz", 1.0), ("ms", 1e-3), ("s", 1.0))
+
+
+def _canon(s: str) -> float | None:
+    s = s.strip().lower()
+    if "-inf" in s:
+        return -math.inf
+    m = _NUM.search(s)
+    if not m:
+        return None
+    rest = s[m.end():].strip()
+    for unit, scale in _SCALE:
+        if rest.startswith(unit):
+            return float(m.group()) * scale
+    return float(m.group())
+
+
+@lru_cache(maxsize=None)
+def _grid(p: str) -> tuple[np.ndarray, list[str]]:
+    k = KNOBS[p]
+    vals = np.arange(int(k.lo), int(k.hi) + 1, dtype=float) if k.is_int else np.linspace(k.lo, k.hi, 4001)
+    return vals, [k.fmt(v) for v in vals]
+
+
+def from_display(p: str, s: str) -> float | None:
+    """Internal value whose display matches s (exact text first, else the nearest number, middle of ties)."""
+    vals, shown = _grid(p)
+    s = s.strip()
+    exact = [v for v, t in zip(vals, shown) if t.lower() == s.lower()]
+    if exact:
+        return float(np.median(exact))
+    want = _canon(s)
+    if want is None:
+        return None
+    nums = np.array([_canon(t) if _canon(t) is not None else np.nan for t in shown])
+    if want == -math.inf:
+        return float(vals[0])
+    d = np.abs(np.where(np.isinf(nums), 1e9, nums) - want)
+    if np.all(np.isnan(d)):
+        return None
+    best = np.nanmin(d)
+    return float(np.median(vals[d == best]))
+
+
+_UNIT_LINE = re.compile(r"^\s*(?:[-*]\s*)?`?([a-z][a-z0-9_]*)`?\s*:\s*(.+?)\s*->\s*(.+?)\s*$", re.M | re.I)
+
+
+def parse_units(text: str) -> list[tuple[str, float]]:
+    out = []
+    for m in _UNIT_LINE.finditer(text.split("Explanation:")[0]):
+        p = m.group(1)
+        if p not in KNOBS:
+            out.append((p, 0.0))  # unknown knob: validate() rejects it, as for raw outputs
+            continue
+        v = from_display(p, m.group(3))
+        if v is not None:
+            out.append((p, v))
+    return out
+
+
+# ------------------------------------------------------------------ export (data + Colab notebook)
+def _key(r: dict) -> str:
+    return f"{r['_run']}/{r['id']}"  # ids repeat across runs
+
+
+def split(seed: int = 0) -> tuple[list[dict], list[dict], int, int]:
+    """-> train (test-1 examples first, then the new ones; each part shuffled), val, patches dropped, n old."""
+    train, val = load_examples(TRAIN_RUNS), load_examples(VAL_RUNS)
+    clash = {r["patch_id"] for r in train} & {r["patch_id"] for r in val}
+    train = [r for r in train if r["patch_id"] not in clash]
+    prev = set(json.loads(PREV_SPLIT.read_text())["train"]) if PREV_SPLIT.exists() else set()
+    old, new = [r for r in train if _key(r) in prev], [r for r in train if _key(r) not in prev]
+    random.Random(seed).shuffle(old)  # nested subsets: the first n of one fixed order
+    random.Random(seed).shuffle(new)
+    return old + new, val, len(clash), len(old)
+
+
+def _notebook(data_b64: str, n_train: int, n_val: int, sizes: list[int]) -> dict:
+    trainer = Path(__file__).with_name("colab_train.py").read_text().split('\nif __name__ == "__main__":')[0]
+    md = lambda s: {"cell_type": "markdown", "metadata": {}, "source": s}
+    code = lambda s, **meta: {"cell_type": "code", "metadata": meta, "execution_count": None, "outputs": [],
+                              "source": s}
+    return {"nbformat": 4, "nbformat_minor": 0,
+            "metadata": {"accelerator": "GPU", "colab": {"gpuType": "T4", "provenance": []},
+                         "kernelspec": {"name": "python3", "display_name": "Python 3"},
+                         "language_info": {"name": "python"}},
+            "cells": [
+                md("# SynthTeach learning test\n\nDoes a small model (Qwen2.5-1.5B-Instruct + LoRA) learn to edit "
+                   f"synth patches from the synthetic data? Trains on {n_train} examples (subsets of "
+                   f"{' / '.join(str(n) if n else 'all' for n in sizes)}, output format {' + '.join(FORMATS)}) "
+                   f"and predicts {n_val} validation edits. Scoring happens on the Mac (it renders with Surge).\n\n"
+                   "1. **Runtime → Change runtime type → T4 GPU** (should already be set).\n"
+                   "2. **Runtime → Run all.** About 1 hour; keep this tab open.\n"
+                   "3. At the end `predictions.json` downloads (to Downloads). Tell Claude it is there."),
+                code("!pip -q uninstall -y torchao  # Colab's old torchao makes peft refuse to load; not needed here\n"
+                     "!pip -q install peft\nimport os\n"
+                     "os.environ['PYTORCH_CUDA_ALLOC_CONF'] = 'expandable_segments:True'  # less fragmentation\n"
+                     "import torch\n"
+                     "print(torch.cuda.get_device_name(0) if torch.cuda.is_available() else "
+                     "'NO GPU: Runtime > Change runtime type > T4 GPU')"),
+                code(f"#@title Training data (hidden: {n_train} train + {n_val} val examples)\n"
+                     f'DATA = "{data_b64}"', cellView="form"),
+                code(trainer),
+                code(f"results = run(load_data(DATA), sizes={sizes}, formats={FORMATS})\n"
+                     "from google.colab import files\nfiles.download('predictions.json')"),
+            ]}
+
+
+def export(out: Path) -> None:
+    from transformers import AutoTokenizer
+    train, val, clash, n_old = split()
+    sizes = [n for n in sorted({120, n_old}) if 0 < n < len(train)] + [0]  # 0 = all
+    scorer = Scorer()
+    rows = lambda recs: [dict(key=_key(r), input=make_io(r, scorer, "raw")[0], raw=make_io(r, scorer, "raw")[1],
+                              units=make_io(r, scorer, "units")[1]) for r in recs]
+    data = dict(model=MODEL, system=SYSTEM, train=rows(train), val=rows(val),
+                export=dict(date=time.strftime("%Y-%m-%d %H:%M"), train_runs=TRAIN_RUNS, val_runs=VAL_RUNS))
+    out.mkdir(parents=True, exist_ok=True)
+    blob = gzip.compress(json.dumps(data).encode())
+    (out / "learn_data.json.gz").write_bytes(blob)
+    (out / "split.json").write_text(json.dumps({"train": [x["key"] for x in data["train"]],
+                                                "val": [x["key"] for x in data["val"]]}, indent=0))
+    nb = _notebook(base64.b64encode(blob).decode(), len(train), len(val), sizes)
+    (out / "learn_test_colab.ipynb").write_text(json.dumps(nb, indent=1))
+    tok = AutoTokenizer.from_pretrained(MODEL)
+    lens = [len(tok(x["input"] + x["raw"])["input_ids"]) for x in data["train"]]
+    multi = lambda recs: f"{sum(len(r['changes']) > 1 for r in recs) / max(len(recs), 1):.0%} multi-knob"
+    print(f"train {len(train)} = {n_old} from test 1 + {len(train) - n_old} new ({multi(train[n_old:])}); "
+          f"sizes {sizes}; ({clash} patches shared with val dropped), val {len(val)} ({multi(val)}) "
+          f"{dict(Counter(r['_run'] for r in val))}; tokens per example median {int(np.median(lens))}, "
+          f"max {max(lens)}; data {len(blob) / 1e6:.1f} MB -> {out / 'learn_test_colab.ipynb'}")
+
+
+# ------------------------------------------------------------------ score (Surge renders, on the Mac)
+def _ci(rows_a: list[dict], rows_b: list[dict] | None = None, metric: str = "request", n: int = 2000):
+    """Bootstrap 95% interval of the metric (%), or of a - b on the same examples (paired)."""
+    a = np.array([bool(r[metric]) for r in rows_a], float)
+    b = np.array([bool(r[metric]) for r in rows_b], float) if rows_b else np.zeros_like(a)
+    rng = np.random.default_rng(0)
+    idx = rng.integers(0, len(a), (n, len(a)))
+    d = (a[idx] - b[idx]).mean(1) * 100
+    return round(float(np.quantile(d, 0.025)), 1), round(float(np.quantile(d, 0.975)), 1)
+
+
+def score(pred_path: Path, out: Path) -> None:
+    preds = json.loads(pred_path.read_text())
+    keys = json.loads((out / "split.json").read_text())
+    by_key = {_key(r): r for r in load_examples(TRAIN_RUNS) + load_examples(VAL_RUNS)}
+    train = [by_key[k] for k in keys["train"] if k in by_key]
+    val = [by_key[k] for k in keys["val"] if k in by_key]
+    if len(val) < len(keys["val"]):
+        print(f"note: {len(keys['val']) - len(val)} val examples no longer pass their check (relabelled?)")
+    scorer = Scorer()
+    ranges = load_ranges() if RANGES_FILE.exists() else {}
+    results, rows_of = {}, {}
+
+    def record(name, rows, extra):
+        for row, r in zip(rows, val):  # rows are in val order
+            row["gold_n"] = len(r["changes"])
+        s = summarize(rows)
+        s["ci"] = _ci(rows)
+        pct = lambda xs: round(100 * sum(bool(x["request"]) for x in xs) / len(xs)) if xs else None
+        s["single"] = pct([x for x in rows if x["gold_n"] == 1])   # request pass when the true edit is 1 knob
+        s["multi"] = pct([x for x in rows if x["gold_n"] > 1])     # ... and when it changes several knobs
+        s["out_multi"] = round(100 * sum(len(x["pred"]) > 1 for x in rows) / len(rows))  # outputs with >1 knob
+        s["by_run"] = {run: round(summarize([x for x in rows if x["run"] == run])["request"])
+                       for run in VAL_RUNS if any(x["run"] == run for x in rows)}
+        results[name], rows_of[name] = {**s, **extra}, rows
+        safe = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
+        (out / f"rows_{safe}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+    record("gold", [scorer.score(r, gold(r)) for r in val], {})
+    for n in sorted({x["n"] for x in preds["runs"].values()}):
+        kw = Keyword(train[:n], ranges)
+        record(f"keyword n={n}", [scorer.score(r, kw.predict(r, scorer.patch(r)[1])) for r in val], {"n": n})
+    for name, run in preds["runs"].items():
+        parse = parse_edit_text if run["format"] == "raw" else parse_units
+        rows = []
+        for r in val:
+            txt = run["outputs"].get(_key(r), "")
+            row = scorer.score(r, parse(txt))
+            row["output"] = txt
+            rows.append(row)
+        kw_rows = rows_of[f"keyword n={run['n']}"]
+        record(name, rows, {k: run[k] for k in ("format", "n", "val_loss", "train_seconds")} |
+               {"vs_keyword_ci": _ci(rows, kw_rows)})
+    (out / "results.json").write_text(json.dumps(results, indent=1))
+    print(f"\nval {len(val)} examples; request = rendered edit does what was asked (95% interval)")
+    print(f"  {'method':20} {'request':>8} {'interval':>13} " + " ".join(f"{m:>7}" for m in METRICS if m != "request")
+          + "  side " + " ".join(f"{run:>7}" for run in VAL_RUNS)
+          + "  1-knob  multi  out>1  vs keyword  val loss")
+    for name, s in results.items():
+        print(f"  {name:20} {s['request']:8.0f} {str(s['ci']):>13} "
+              + " ".join(f"{s[m]:7.0f}" for m in METRICS if m != "request")
+              + f"  {s['side']:4.1f} " + " ".join(f"{s['by_run'].get(run, '-'):>7}" for run in VAL_RUNS)
+              + f"  {str(s['single']):>6} {str(s['multi']):>6} {s['out_multi']:6}"
+              + (f"  {str(s['vs_keyword_ci']):>10}  {s['val_loss']:.3f}" if "vs_keyword_ci" in s else ""))
+    print(f"renders: {scorer.renders} new")
+
+
+def main(argv=None) -> None:
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("export")
+    sc = sub.add_parser("score")
+    sc.add_argument("predictions", nargs="?", default=str(Path.home() / "Downloads" / "predictions.json"))
+    a = ap.parse_args(argv)
+    if a.cmd == "export":
+        export(OUT)
+    else:
+        score(Path(a.predictions), OUT)
+
+
+if __name__ == "__main__":
+    main()

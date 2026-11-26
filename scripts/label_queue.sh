@@ -1,0 +1,34 @@
+#!/bin/zsh
+# Label the edits that wait for the LLM (drop_reason llm_quota), one run at a time, in priority order:
+# val_v3, then train before val_v2 (2026-11-25, Tomer: val has ~280 already; the next learning test needs
+# multi-knob train examples: train_v3 is the v3 mix that matches val_v3), then val_v2, then the big train_v2.
+# Safe to re-run every day: each step continues where it stopped (saves every 10 records; LLM answers are cached).
+# A run whose generator is still rendering is skipped (two writers on one examples.jsonl would clash).
+# Stops at the first "quota used up": the next run would only find the same empty quota.
+# Progress:  PYTHONPATH=src .venv/bin/python -m synthteach.label_status
+cd "$(dirname "$0")/.." || exit 1
+export PYTHONWARNINGS=ignore PYTHONPATH=src
+PY=".venv/bin/python -u -m synthteach.pipeline"
+QUEUE=(  # name | the run's original arguments (resuming needs the same patch selection)
+  "val_v3|--n-patches 159 --edits-per-patch 3 --mix v3 --seed 2 --split val --audio sample"
+  "train_v3|--n-patches 600 --edits-per-patch 4 --mix v3 --seed 2 --split train --audio sample"
+  "train_drive|--n-patches 400 --edits-per-patch 3 --mix drive --seed 1 --split train --audio sample"
+  "val_v2|--n-patches 1000 --edits-per-patch 6 --mix v2 --split val --audio sample"
+  "train_v2|--n-patches 2000 --edits-per-patch 6 --mix v2 --split train --audio sample"
+)
+for item in $QUEUE; do
+  name=${item%%|*}; args=${item#*|}; out=data/runs/$name; log=data/runs/label_$name.log
+  if pgrep -f -- "synthteach.pipeline .*--out $out\$" >/dev/null; then
+    echo "$(date '+%F %T') $name: still rendering -> skipped"; continue
+  fi
+  echo "$(date '+%F %T') $name: labelling"
+  start=$(cat $log 2>/dev/null | wc -l)  # look only at this pass's lines (the log grows across days)
+  eval $PY --refresh-text-only --out $out >> $log 2>&1  # same patch-text format in every run
+  eval $PY $args --out $out >> $log 2>&1
+  code=$?
+  new=$(tail -n +$((start + 1)) $log)
+  echo "$(date '+%F %T') $name: exit $code | $(echo $new | grep -E 'labelled [0-9]+/' | tail -1 | sed 's/^ *//')"
+  if echo $new | grep -q "quota used up -> the rest waits"; then
+    echo "$(date '+%F %T') LLM quota used up -> stopping; re-run this script tomorrow"; break
+  fi
+done

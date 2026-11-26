@@ -1,0 +1,26 @@
+numpy
+soundfile
+pedalboard>=0.9
+librosa
+openai
+pandas
+scikit-learn
+matplotlib
+pyarrow
+torch
+transformers>=4.57
+peft>=0.22
+accelerate
+# laion_clap: install separately with  pip install --no-deps laion_clap  (its pins downgrade numpy/librosa)
+torchvision
+torchlibrosa
+ftfy
+braceexpand
+webdataset
+h5py
+wget
+progressbar
+huggingface_hub
+# research models (Audio Commons + MOSQITO)
+mosqito
+# timbral_models: install with  pip install --no-deps timbral_models pyloudnorm six  (its own pins are outdated; shims in research_features.py)
