@@ -129,7 +129,9 @@ hinted prompts. So no gain in vocabulary and no cost in kept rate. (At 248 reque
 p≈0.06, and it disappeared with more data: a reminder not to read early A/B numbers.) Tomer's objection to design 1:
 the feature -> word table is one more hand-made decision ("hollow = odd harmonics" is our assumption), so the data
 would teach our mapping. **Design 2 (labels from 2026-11-28 on, `hint_design = "lexicon"`):** the hinted arm gets
-all 60 literature words (scripts/vocab_check.py) as bare words, shuffled per prompt, "optional: use one only if it
+all 76 words of scripts/vocab_check.py (60 from listening studies and studio use, plus 16 common studio words
+added the same day for mid-range, envelope, space and movement: scooped, honky, boxy, muffled, snappy, dry, washy,
+pulsing, swelling, tight, focused, edgy, shimmering, evolving, creamy, warbly) as bare words, shuffled per prompt, "optional: use one only if it
 describes the change you ask for". The writer LLM decides which word fits; the only choice left to us is the word
 list, taken from published timbre studies. Report: per arm kept rate and literature-word coverage, which words the
 list adds (used with vs without the list), kept rate of those words, and order bias (position of used words in the

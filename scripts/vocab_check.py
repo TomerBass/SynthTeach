@@ -3,7 +3,7 @@ Run from the repo:  .venv/bin/python scripts/vocab_check.py   (2026-11-26; see d
 import glob, json, re, collections
 # word -> (regex stem, source). Sources: Z = Zacharakis et al. 2012; RH = Reymore & Huron 2020 scales;
 # PD = Pratt & Doak 1976; H = Howard (via Zacharakis); HY = Hayes et al. 2022 (synth); AC = Audio Commons models;
-# SL = synth / producer slang (not from a study)
+# SL = synth / producer slang (not from a study); SL2 = more of those, added 2026-11-27
 W = {
  "bright": (r"bright", "Z RH PD AC"), "dark": (r"dark", "Z"), "dull": (r"dull", "Z PD"), "brilliant": (r"brillian", "Z RH"),
  "sparkling": (r"sparkl", "RH"), "warm": (r"warm", "Z PD AC"), "cold": (r"cold", "PD"), "rough": (r"rough", "Z AC"),
@@ -18,10 +18,15 @@ W = {
  "sweet": (r"sweet", "Zacharakis 2025"), "fresh": (r"fresh", "Zacharakis 2025"),
  "fat": (r"\bfat", "SL"), "punchy": (r"punch", "SL"), "airy": (r"\bair|breath", "SL"), "muddy": (r"mud", "SL"),
  "tinny": (r"tinn", "SL"), "crisp": (r"crisp", "SL"), "glassy": (r"glass", "SL"), "gritty": (r"grit|dirt|crunch", "SL"),
- "lush": (r"lush", "SL"), "wobbly": (r"wobbl|wobbl|pulsing|throb", "SL"), "squelchy": (r"squelch|acid", "SL"),
+ "lush": (r"lush", "SL"), "wobbly": (r"wobbl", "SL"), "squelchy": (r"squelch|acid", "SL"),
  "aggressive": (r"aggress", "SL"), "dreamy": (r"dream|ethereal", "SL"), "analog": (r"analog", "SL"),
  "round": (r"round", "SL"), "wide": (r"wide|wider|width|spacious", "SL"), "distant": (r"distan|far away", "SL"),
  "bell-like": (r"\bbell", "SL"), "plucky": (r"pluck", "SL"),
+ # SL2: common studio words added 2026-11-27 (mid-range, envelope, space, movement)
+ "scooped": (r"scoop", "SL2"), "honky": (r"honk", "SL2"), "boxy": (r"box", "SL2"), "muffled": (r"muffl", "SL2"),
+ "snappy": (r"snap", "SL2"), "dry": (r"dry|drier", "SL2"), "washy": (r"wash", "SL2"), "pulsing": (r"puls|throb", "SL2"),
+ "swelling": (r"swell", "SL2"), "tight": (r"tight", "SL2"), "focused": (r"focus", "SL2"), "edgy": (r"edg", "SL2"),
+ "shimmering": (r"shimmer", "SL2"), "evolving": (r"evolv", "SL2"), "creamy": (r"cream", "SL2"), "warbly": (r"warbl", "SL2"),
 }
 
 

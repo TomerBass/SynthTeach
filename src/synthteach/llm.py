@@ -150,8 +150,9 @@ def style_desc(style: str, examples_seed: str = "") -> str:
 # so a word is kept only if the checker reads it the same way.
 # First design (2026-11-26, commit 82d4999): 2 words per measured effect from a hand-made feature -> word table. It
 # put our own word mapping into the data and lowered the kept rate (50% vs 62% without, 248 requests).
-# Words: the 60 of scripts/vocab_check.py (listening studies: Zacharakis et al. 2012, Reymore & Huron 2020, Pratt &
-# Doak 1976, Hayes et al. 2022, Audio Commons; plus common studio words). None is in BANNED.
+# Words: the 76 of scripts/vocab_check.py: listening studies (Zacharakis et al. 2012, Reymore & Huron 2020, Pratt &
+# Doak 1976, Hayes et al. 2022, Audio Commons) plus common studio words; 16 of these added 2026-11-27 (scooped,
+# snappy, dry, washy ...) so the list is not only timbre adjectives. None is in BANNED.
 HINT_SHARE = 0.5
 LEXICON = [
     "bright", "dark", "dull", "brilliant", "sparkling", "warm", "cold", "rough", "smooth", "harsh", "shrill", "sharp",
@@ -160,6 +161,9 @@ LEXICON = [
     "singing", "watery", "boomy", "reverberant", "sweet", "fresh", "fat", "punchy", "airy", "muddy", "tinny", "crisp",
     "glassy", "gritty", "lush", "wobbly", "squelchy", "aggressive", "dreamy", "analog", "round", "wide", "distant",
     "bell-like", "plucky",
+    # common studio words (added 2026-11-27): mid-range, envelope, space and movement
+    "scooped", "honky", "boxy", "muffled", "snappy", "dry", "washy", "pulsing",
+    "swelling", "tight", "focused", "edgy", "shimmering", "evolving", "creamy", "warbly",
 ]
 
 
