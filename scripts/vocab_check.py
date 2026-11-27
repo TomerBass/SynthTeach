@@ -23,18 +23,25 @@ W = {
  "round": (r"round", "SL"), "wide": (r"wide|wider|width|spacious", "SL"), "distant": (r"distan|far away", "SL"),
  "bell-like": (r"\bbell", "SL"), "plucky": (r"pluck", "SL"),
 }
-written, kept = [], []
-for f in glob.glob("data/runs/*/examples.jsonl"):
-    for l in open(f):
-        try: r = json.loads(l)
-        except json.JSONDecodeError: continue
-        if r.get("request"):
-            written.append(r["request"].lower())
-            if r.get("kept") and r.get("check") == "match": kept.append(r["request"].lower())
-cnt = lambda reqs, rx: sum(1 for t in reqs if re.search(r"\b(?:" + rx + ")", t))
-rows = [(w, cnt(written, rx), cnt(kept, rx), src) for w, (rx, src) in W.items()]
-print(f"{len(written)} written requests, {len(kept)} kept (check = match)\n")
-print(f"{'word':12} {'written':>7} {'kept':>5} {'kept%':>6}  source")
-for w, a, b, s in sorted(rows, key=lambda t: -t[2]):
-    print(f"{w:12} {a:7} {b:5} {(f'{100*b/a:.0f}%' if a else '-'):>6}  {s}")
-json.dump(rows, open("data/eda/vocab_rows.json", "w"))
+
+
+def main():
+    written, kept = [], []
+    for f in glob.glob("data/runs/*/examples.jsonl"):
+        for l in open(f):
+            try: r = json.loads(l)
+            except json.JSONDecodeError: continue
+            if r.get("request"):
+                written.append(r["request"].lower())
+                if r.get("kept") and r.get("check") == "match": kept.append(r["request"].lower())
+    cnt = lambda reqs, rx: sum(1 for t in reqs if re.search(r"\b(?:" + rx + ")", t))
+    rows = [(w, cnt(written, rx), cnt(kept, rx), src) for w, (rx, src) in W.items()]
+    print(f"{len(written)} written requests, {len(kept)} kept (check = match)\n")
+    print(f"{'word':12} {'written':>7} {'kept':>5} {'kept%':>6}  source")
+    for w, a, b, s in sorted(rows, key=lambda t: -t[2]):
+        print(f"{w:12} {a:7} {b:5} {(f'{100*b/a:.0f}%' if a else '-'):>6}  {s}")
+    json.dump(rows, open("data/eda/vocab_rows.json", "w"))
+
+
+if __name__ == "__main__":
+    main()

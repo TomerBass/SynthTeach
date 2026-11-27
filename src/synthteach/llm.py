@@ -141,78 +141,42 @@ def style_desc(style: str, examples_seed: str = "") -> str:
                                    else ", ".join(f'"{p}"' for p in picks))
 
 
-# ---------------------------------------------------------------- timbre word hints (2026-11-26)
+# ---------------------------------------------------------------- timbre lexicon (2026-11-27)
 # Tomer: the requests use few timbre words (bright, dark, sharp, soft ...) and almost none of the ones listening
-# studies find (hollow, nasal, thin, fat, rich, pure ...; scripts/vocab_check.py, docs/report_notes.md). So half
-# of the prompts (HINT_SHARE, chosen per record) get optional words for the measured effects: a word is offered
-# only when its effect really happened, a couple at a time, rotated (AttrPrompt-style attributes, not one fixed
-# list, which would be copied everywhere). The other half gets the old prompt unchanged: an A/B for the report.
-# The check is not told about the hints, so a hinted word is kept only if the checker reads it the same way.
-# Sources: listening-study adjectives (Zacharakis et al. 2012, Reymore & Huron 2020, Pratt & Doak 1976, Hayes et al.
-# 2022) where they fit an effect, else common studio words. None of these is in BANNED.
+# studies find (hollow, nasal, thin, fat, rich, pure ...; scripts/vocab_check.py, docs/report_notes.md). So half of
+# the prompts (HINT_SHARE, chosen per record) list the whole timbre lexicon below as bare words, shuffled per prompt
+# (words early in a list get picked more). The writer decides whether a word fits the change; we do not map words
+# to effects. The other half gets the plain prompt: an A/B for the report. The check is not told about the list,
+# so a word is kept only if the checker reads it the same way.
+# First design (2026-11-26, commit 82d4999): 2 words per measured effect from a hand-made feature -> word table. It
+# put our own word mapping into the data and lowered the kept rate (50% vs 62% without, 248 requests).
+# Words: the 60 of scripts/vocab_check.py (listening studies: Zacharakis et al. 2012, Reymore & Huron 2020, Pratt &
+# Doak 1976, Hayes et al. 2022, Audio Commons; plus common studio words). None is in BANNED.
 HINT_SHARE = 0.5
-HINT_WORDS = {  # (feature, +1 = went up / -1 = went down): words for the result
-    # no brightness / tilt words: bright / dark already fill the requests (183 / 71 of 756 kept), and as the
-    # most common biggest effect they took most hint slots (first draft: "open" / "brilliant" ~800x each)
-    ("sub", 1): ["rumbling", "subby"], ("bass", 1): ["fat", "full"], ("bass", -1): ["thin", "tinny"],
-    ("lowmid", 1): ["thick", "warm"], ("lowmid", -1): ["less muddy", "clearer"],
-    ("mid", 1): ["nasal", "honky"], ("mid", -1): ["scooped"],
-    ("uppermid", 1): ["edgy", "shrill"], ("uppermid", -1): ["less shrill", "smoother"],
-    ("presence", 1): ["crisp", "cutting"], ("presence", -1): ["muffled", "distant"],
-    ("air", 1): ["open", "breathy"], ("air", -1): ["closed", "muffled"],
-    ("resonance", 1): ["squelchy", "peaky"], ("resonance", -1): ["less peaky", "smoother"],
-    ("fundamental", 1): ["round", "solid"], ("fundamental", -1): ["thin"],
-    ("oddeven", 1): ["hollow", "clarinet-like"], ("oddeven", -1): ["full", "buzzy"],
-    ("harmslope", 1): ["buzzy", "brassy"], ("harmslope", -1): ["mellow", "round"],
-    ("richness", 1): ["rich", "complex"], ("richness", -1): ["pure", "simple"],
-    ("spread", 1): ["thick", "lush", "chorused"], ("spread", -1): ["focused", "tight"],
-    # no noisiness words: "noise between the harmonics" also rises with drive and heavy detune, so "breathy" /
-    # "hissy" would mislabel those edits (and noisy / gritty are common already)
-    ("attack", 1): ["swelling"], ("attack", -1): ["snappy", "punchy"],
-    ("decay", 1): ["ringing"], ("decay", -1): ["tight", "percussive"],
-    ("sustain", 1): ["sustained"], ("sustain", -1): ["percussive"],
-    ("release", 1): ["lingering"], ("release", -1): ["tight", "dry"],
-    ("tail", 1): ["lingering", "washy"], ("tail", -1): ["dry", "tight"],
-    ("echo", 1): ["echoey"], ("echo", -1): ["dry"],
-    ("onset_bright", 1): ["plucky", "snappy"], ("onset_bright", -1): ["soft-edged"],
-    ("sweep_time", 1): ["sweeping", "wah-like"], ("sweep_time", -1): ["snappier"],
-    ("movement", 1): ["animated", "evolving"], ("movement", -1): ["static", "steady"],
-    ("tremolo", 1): ["pulsing", "throbbing"], ("tremolo", -1): ["steady"],
-    ("beating", 1): ["shimmering", "lush"], ("beating", -1): ["steady", "focused"],
-    ("vibrato", 1): ["warbly", "wobbly"], ("vibrato", -1): ["steady"],
-    ("width", 1): ["spacious", "wide"], ("width", -1): ["focused", "centered"],
-    ("correlation", 1): ["centered"], ("correlation", -1): ["spacious", "diffuse"],
-}
+LEXICON = [
+    "bright", "dark", "dull", "brilliant", "sparkling", "warm", "cold", "rough", "smooth", "harsh", "shrill", "sharp",
+    "soft", "gentle", "clear", "pure", "rich", "full", "thick", "thin", "dense", "compact", "heavy", "deep",
+    "hollow", "nasal", "reedy", "pinched", "buzzy", "metallic", "brassy", "woody", "noisy", "percussive", "rumbling",
+    "singing", "watery", "boomy", "reverberant", "sweet", "fresh", "fat", "punchy", "airy", "muddy", "tinny", "crisp",
+    "glassy", "gritty", "lush", "wobbly", "squelchy", "aggressive", "dreamy", "analog", "round", "wide", "distant",
+    "bell-like", "plucky",
+]
 
 
-def word_hints(delta: dict[str, float], thresholds: dict[str, float], rng: random.Random,
-               n_effects: int = 2, per_effect: int = 2, look: int = 3) -> list[tuple[str, str]]:
-    """[(word, effect)] for up to `n_effects` of the `look` biggest audible effects that have words, up to
-    `per_effect` words each, picked at random."""
-    from . import features as F
-    out = []
-    effects = [k for k in F.audible(delta, thresholds)[:look] if HINT_WORDS.get((k, 1 if delta[k] > 0 else -1))]
-    for k in effects[:n_effects]:
-        sign = 1 if delta[k] > 0 else -1
-        words = HINT_WORDS[(k, sign)]
-        effect = F._WORDS[k][0 if sign > 0 else 1].split(" (")[0]
-        out += [(w, effect) for w in rng.sample(words, min(per_effect, len(words)))]
-    return out
+def lexicon_order(rng: random.Random) -> list[str]:
+    """The whole lexicon in a random order."""
+    return rng.sample(LEXICON, len(LEXICON))
 
 
-def hint_line(hints: list[tuple[str, str]]) -> str:
-    if not hints:
+def hint_line(words: list[str]) -> str:
+    if not words:
         return ""
-    by_effect: dict[str, list[str]] = {}
-    for w, e in hints:
-        by_effect.setdefault(e, []).append(w)
-    return ("\nTimbre words musicians often use for these effects (optional: use one only if it fits the change "
-            "and the style, otherwise your own words): " + "; ".join(f"{' or '.join(ws)} ({e})"
-                                                                     for e, ws in by_effect.items()) + ".")
+    return ("\nTimbre words musicians use (optional: use one only if it describes the change you ask for and fits "
+            "the style, otherwise use your own words): " + ", ".join(words) + ".")
 
 
 def build_prompt(patch_text: str, change_text: str, effect: str, style: str, ratings: str = "not measured",
-                 examples_seed: str = "", hints: list[tuple[str, str]] = ()) -> str:
+                 examples_seed: str = "", hints: list[str] = ()) -> str:
     return PROMPT.format(patch=patch_text, change=change_text, effect=effect, style=style, ratings=ratings,
                          hints=hint_line(list(hints)), style_desc=style_desc(style, examples_seed),
                          banned=", ".join(BANNED))

@@ -122,3 +122,22 @@ lexical overfitting (offered words overused), hence feature-conditioned, rotated
 **What to report:** per arm: distinct words and coverage of the literature list (scripts/vocab_check.py), kept
 rate, kept rate per hinted word (does the independent checker read "hollow" as odd/even?), how often a hinted word
 is used, and model results on val split by the arm of the training data.
+
+**Results of design 1 and the switch to design 2 (2026-11-27).** Design 1 (words per measured effect, above), 532
+requests: kept 54% with words vs 53% without; literature words seen 46/60 in both arms; a hinted word used in 27% of
+hinted prompts. So no gain in vocabulary and no cost in kept rate. (At 248 requests the gap looked like 50% vs 62%,
+p≈0.06, and it disappeared with more data: a reminder not to read early A/B numbers.) Tomer's objection to design 1:
+the feature -> word table is one more hand-made decision ("hollow = odd harmonics" is our assumption), so the data
+would teach our mapping. **Design 2 (labels from 2026-11-28 on, `hint_design = "lexicon"`):** the hinted arm gets
+all 60 literature words (scripts/vocab_check.py) as bare words, shuffled per prompt, "optional: use one only if it
+describes the change you ask for". The writer LLM decides which word fits; the only choice left to us is the word
+list, taken from published timbre studies. Report: per arm kept rate and literature-word coverage, which words the
+list adds (used with vs without the list), kept rate of those words, and order bias (position of used words in the
+shuffled list). scripts/hints_ab.py prints both designs.
+
+**Why requests are dropped (all 1,991 checked requests to 2026-11-27).** Measured per request, at its weakest main
+part: 46% ask for something that did not audibly change (or changed the other way) — essentially all the drops
+(kept 1%); 5% ask for a slight change (1–2× the audibility threshold), 18% noticeable (2–5×), 31% large (≥5×), all
+kept. So the writer does not drop examples by describing mild effects; drops come from words the checker reads as a
+change the audio does not have (e.g. "cut through the mix" read as presence + loudness when only brightness moved).
+The writer is told to ask for the biggest effect; 55% of requests aim at it, in both arms.

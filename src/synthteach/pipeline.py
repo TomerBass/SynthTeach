@@ -114,14 +114,14 @@ def label(rec: dict, writer, seed: int) -> None:
     Only a full "match" stays kept. Raises L.QuotaExhausted when every provider is out of quota."""
     from .decompose import check, decompose
     style = L.pick_style(random.Random(f"{seed}-{rec['id']}-style"))
-    hrng = random.Random(f"{seed}-{rec['id']}-hints")  # timbre word hints on half the records (A/B, see llm.py)
+    hrng = random.Random(f"{seed}-{rec['id']}-hints")  # timbre lexicon on half the records (A/B, see llm.py)
     hint_arm = hrng.random() < L.HINT_SHARE
-    hints = L.word_hints(rec["delta"], rec["thresholds"], hrng) if hint_arm else []
+    hints = L.lexicon_order(hrng) if hint_arm else []
     prompt = L.build_prompt(rec["patch_text"], rec["edit_human"], rec["effect_words"], style,
                             ratings=rec.get("ratings", "not measured"), examples_seed=f"{seed}-{rec['id']}-examples",
                             hints=hints)
     rec.update(style=style, prompt=prompt, request="", explanation="", llm="", kept=True, drop_reason="",
-               hint_arm=hint_arm, hints=[w for w, _ in hints])
+               hint_arm=hint_arm, hint_design="lexicon", hints=hints)
     if writer is None:
         return  # no LLM configured: keep the prompt only
     parsed = L.parse_response(writer.complete(prompt, temperature=L.STYLE_TEMPERATURE.get(style, 0.9)))
