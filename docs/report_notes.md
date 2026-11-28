@@ -137,6 +137,8 @@ list, taken from published timbre studies. Report: per arm kept rate and literat
 list adds (used with vs without the list), kept rate of those words, and order bias (position of used words in the
 shuffled list). scripts/hints_ab.py prints both designs.
 
+**Results of design 2 (labels of 2026-11-28, 508 requests).** Kept 47% with the list vs 52% without (z = −1.2, not significant); literature words seen 57/76 vs 58/76; lexicon words per request 1.44 vs 1.62; a request has at least one lexicon word in 79% of both arms; the 16 new studio words appear in 59 vs 58 requests. The list changes which words appear a little (e.g. tight 15 vs 8, glassy 6 vs 3) but not how many or how often they are kept, and there is no order bias (mean position of used words 0.46, 0.5 = none). Both designs together (1,039 requests): kept 50% vs 53%. **Conclusion for the report:** the writer LLM already speaks the timbre vocabulary of the listening studies without being given it; word hints, per-effect or the whole lexicon, add neither variety nor kept examples. A negative result, kept as one.
+
 **Why requests are dropped (all 1,991 checked requests to 2026-11-27).** Measured per request, at its weakest main
 part: 46% ask for something that did not audibly change (or changed the other way) — essentially all the drops
 (kept 1%); 5% ask for a slight change (1–2× the audibility threshold), 18% noticeable (2–5×), 31% large (≥5×), all
