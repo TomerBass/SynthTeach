@@ -223,6 +223,10 @@ def load_env(path: Path = ROOT / ".env") -> None:
                 os.environ.setdefault(k.strip(), v.strip().strip('"'))
 
 
+CLIENT_TIMEOUT = 180  # s per network read (the openai client's default is 600, x3 with its own retries)
+HARD_TIMEOUT = 600  # s per attempt, wall clock (covers the client's 3 tries of CLIENT_TIMEOUT)
+
+
 @dataclass
 class LLM:
     """One provider + model."""
@@ -266,7 +270,8 @@ class LLM:
             model = os.environ.get("LLM_MODEL", model)
         if judge:  # the judge ignores per-entry models: it uses its own (cheaper, separate-quota) model
             model = (os.environ.get("LLM_JUDGE_MODEL") if primary else None) or JUDGE_DEFAULTS.get(provider, model)
-        return cls(provider, model, OpenAI(base_url=base, api_key=key), interval)
+        timeout = {} if provider == "ollama" else {"timeout": CLIENT_TIMEOUT}  # local models may be slow
+        return cls(provider, model, OpenAI(base_url=base, api_key=key, **timeout), interval)
 
     @property
     def name(self) -> str:
@@ -297,7 +302,7 @@ class LLM:
                 extra = {"reasoning_effort": reasoning} if thinks else {}
                 if qwen and self.provider == "groq":  # keep Qwen's <think> text out of the answer
                     extra = {"reasoning_format": "hidden"}
-                r = self.client.chat.completions.create(
+                r = self._create(
                     model=self.model, temperature=temperature,
                     max_tokens=1500 if (reasoning == "low" and self.provider != "gemini" and not qwen) else 4000,
                     messages=[{"role": "user", "content": prompt}], extra_body=extra or None)
@@ -315,6 +320,33 @@ class LLM:
                 time.sleep(min(60, 5 * 2 ** attempt))
                 print(f"  LLM retry {attempt + 1}: {type(e).__name__}: {str(e)[:120]}")
         raise RuntimeError("unreachable")
+
+    def _create(self, **kw):
+        """client.chat.completions.create with a wall-clock limit. The client's own timeout is per network read,
+        and on 2026-11-28 one read stalled for 80+ minutes without it firing, which stopped the whole label queue.
+        The call runs in a daemon thread; if it has not answered in HARD_TIMEOUT s, it is abandoned (with a fresh
+        client, so the stuck connection is not reused) and a TimeoutError goes to the retry loop."""
+        if self.provider == "ollama":
+            return self.client.chat.completions.create(**kw)
+        import threading
+        box: dict = {}
+
+        def run():
+            try:
+                box["r"] = self.client.chat.completions.create(**kw)
+            except Exception as e:  # handed to the caller's retry loop
+                box["e"] = e
+
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        t.join(HARD_TIMEOUT)
+        if t.is_alive():
+            from openai import OpenAI
+            self.client = OpenAI(base_url=str(self.client.base_url), api_key=self.client.api_key, timeout=CLIENT_TIMEOUT)
+            raise TimeoutError(f"no answer within {HARD_TIMEOUT} s (stalled connection)")
+        if "e" in box:
+            raise box["e"]
+        return box["r"]
 
     def _read_cache(self) -> dict[str, str]:
         mem = _CACHES.get(self.cache_path)
