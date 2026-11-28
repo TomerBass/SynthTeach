@@ -149,11 +149,13 @@ def style_desc(style: str, examples_seed: str = "") -> str:
 # to effects. The other half gets the plain prompt: an A/B for the report. The check is not told about the list,
 # so a word is kept only if the checker reads it the same way.
 # First design (2026-11-26, commit 82d4999): 2 words per measured effect from a hand-made feature -> word table. It
-# put our own word mapping into the data and lowered the kept rate (50% vs 62% without, 248 requests).
+# put our own word mapping into the data (the early 50% vs 62% kept gap at 248 requests was noise: 54% vs 53% at 532).
 # Words: the 76 of scripts/vocab_check.py: listening studies (Zacharakis et al. 2012, Reymore & Huron 2020, Pratt &
 # Doak 1976, Hayes et al. 2022, Audio Commons) plus common studio words; 16 of these added 2026-11-27 (scooped,
 # snappy, dry, washy ...) so the list is not only timbre adjectives. None is in BANNED.
-HINT_SHARE = 0.5
+# OFF since 2026-11-28: neither design changed the kept rate or the words used (1,039 requests; the writer already
+# uses these words without the list, docs/report_notes.md), so the list only cost prompt tokens. 0.5 = the A/B.
+HINT_SHARE = 0.0
 LEXICON = [
     "bright", "dark", "dull", "brilliant", "sparkling", "warm", "cold", "rough", "smooth", "harsh", "shrill", "sharp",
     "soft", "gentle", "clear", "pure", "rich", "full", "thick", "thin", "dense", "compact", "heavy", "deep",

@@ -43,7 +43,8 @@ def main():
                 r = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            if "hint_arm" in r and r.get("request"):  # labelled with the A/B code (2026-11-27 on)
+            # labelled with the A/B code (2026-11-27 to 2026-11-28); "off" = hints turned off, not part of the A/B
+            if "hint_arm" in r and r.get("request") and r.get("hint_design") != "off":
                 r["_run"] = Path(f).parent.name
                 recs.append(r)
     ok = lambda r: bool(r.get("kept") and r.get("check") == "match")

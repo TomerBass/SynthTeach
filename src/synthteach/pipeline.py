@@ -121,7 +121,7 @@ def label(rec: dict, writer, seed: int) -> None:
                             ratings=rec.get("ratings", "not measured"), examples_seed=f"{seed}-{rec['id']}-examples",
                             hints=hints)
     rec.update(style=style, prompt=prompt, request="", explanation="", llm="", kept=True, drop_reason="",
-               hint_arm=hint_arm, hint_design="lexicon", hints=hints)
+               hint_arm=hint_arm, hint_design="lexicon" if L.HINT_SHARE > 0 else "off", hints=hints)
     if writer is None:
         return  # no LLM configured: keep the prompt only
     parsed = L.parse_response(writer.complete(prompt, temperature=L.STYLE_TEMPERATURE.get(style, 0.9)))
