@@ -221,7 +221,9 @@ def _notebook(data_b64: str, n_train: int, n_val: int, sizes: list[int]) -> dict
                      f'DATA = "{data_b64}"', cellView="form"),
                 code(trainer),
                 code(f"results = run(load_data(DATA), sizes={sizes}, formats={FORMATS})\n"
-                     "from google.colab import files\nfiles.download('predictions.json')"),
+                     "try:  # Colab: download; Kaggle (run as Save Version): the file is in the version's Output tab\n"
+                     "    from google.colab import files\n    files.download('predictions.json')\n"
+                     "except Exception as e:\n    print('predictions.json saved in', __import__('os').getcwd())"),
             ]}
 
 
