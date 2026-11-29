@@ -145,3 +145,73 @@ part: 46% ask for something that did not audibly change (or changed the other wa
 kept. So the writer does not drop examples by describing mild effects; drops come from words the checker reads as a
 change the audio does not have (e.g. "cut through the mix" read as presence + loudness when only brightness moved).
 The writer is told to ask for the biggest effect; 55% of requests aim at it, in both arms.
+
+## Learning test 2 and 2b: LoRA vs the keyword baseline at ~1,000 examples (2026-11-28)
+
+**Setup.** Qwen2.5-1.5B-Instruct + LoRA (r16, 3 epochs, units output format), free Colab T4. Train 948 (206 from
+test 1 + 742 new, 74% multi-knob), nested subsets 120 / 206 / 948; val 323 (74% multi-knob; val_v1 28, val_v2 125,
+val_v3 135, val_types 35). Metric "request pass" = the rendered edit does what the request asks (any knob counts).
+Files: data/learn_test/2026-11-28/ (test 2), 2026-11-28b/ (test 2b), test 1 in 2026-11-24/. With 323 val, an
+interval is about ±5 points.
+
+| request pass (%) | n=120 | n=206 | n=948 |
+|---|---|---|---|
+| keyword | 31 | 33 | 41 (35.6–46.1) |
+| LoRA, stored knob order (test 2) | 30 | 35 | 40 (35.0–45.8) |
+| LoRA, main change first (test 2b) | 33 | 36 | 39 (33.7–44.6) |
+| gold ceiling | | | 93 |
+
+- **LoRA ties the keyword baseline.** At n=948 the paired difference is −6.5 to +5.3 (test 2), −7.7 to +4.3 (2b). LoRA picks the gold knob (+6, 2.2 to 9.9) and family (3.4 to 12.1) more often, which is significant, but that doesn't give more passes.
+- **More data helps both about equally.** From 206 to 948: LoRA +5 (−0.6 to +10.8, n.s.), keyword +8 (3.1 to 13.0). Val loss 1.117 → 1.077 → 0.741.
+- **Multi-knob outputs appear but don't help.** Outputs with >1 knob: about 0% at n ≤ 206 and 18% at n=948 (some copy 8–15-knob blocks). On multi-knob val edits they pass 38% vs 40% for 1-knob outputs.
+- **Target order is not the cause (test 2b).** In test 2 only 36% of multi-knob targets listed the main change first, and LoRA put amp attack first in 73/323 answers (11 asked for it). Listing the main change first (same split, inputs and knob lines) removed that habit. Request pass didn't change: paired −6.2 to +3.7 at n=948. Outputs with >1 knob fell to 7%.
+- **Both models play safe on families.** About 90% of both models' answers are filter or envelope knobs. In train, 38% of main changes are oscillator, modulation, FX or drive (val 41%), so this isn't a data shortage. By gold family at n=948: LoRA ahead on filter (47 vs 42) and modulation (48 vs 35), behind on envelope (43 vs 52) and oscillator (23 vs 32). All n.s.
+- **They solve different examples.** Both pass 84, both fail 146, only LoRA 46, only keyword 47; picking the better of the two each time would give 55%.
+
+**What decides the 93 disagreements (read by hand, approximate).**
+
+| cause | ~n | winner |
+|---|---|---|
+| word → knob/family (understanding the request; e.g. "pulse" → LFO on amp level, "mono" → fewer unison voices) | 36 | mostly LoRA |
+| direction or amount on the same knob (e.g. "more sub" → LoRA closes a lowpass to 44 Hz) | 24 | about even |
+| patch state (decay moved with sustain at 100%, the filter not in the signal path moved, filter Off → LoRA turns on a lowpass) | 17 | LoRA 11, keyword 6 |
+| LoRA picks a knob that does nothing audible (amp decay *curve* 6×, attack 0 → 10 ms 5×) | 15 | keyword |
+
+The winner used the gold edit's main knob in only 28/93 cases: requests usually have several valid answers, and
+the gold knob of a transplant edit is often not the one the words point to.
+
+**Conclusion for the report.** At ~1,000 synthetic examples a 1.5B LoRA model learns the format (100% valid) and
+some request understanding beyond word counting, but it does not beat a keyword table on request pass. Its gains
+in word → knob mapping and state reading are cancelled by dead-knob choices and direction errors. State-dependent
+cases, the ones our research question is about, are only ~5% of val (17/323), too few to measure an advantage.
+Target knob order is not the explanation (test 2b, a negative result).
+
+## Spoken A/B pilot, 1 listener (Tomer), 10 pairs (2026-11-29)
+
+Test-split patches (data/runs/test_pilot, never labelled or trained on), random A/B order (5 reversed),
+loudness-matched; question "What would you change in the first sound (A) to get the second (B)?"; answered by
+voice (src/synthteach/pilot_test.py, page + local server; Whisper small.en transcripts in
+data/listening/pilot_v1/answers/transcripts.json; key in data/listening/pilot_v1_key.json). The 76-word lexicon was
+on screen for 10 of the 12 takes (logged per take), so the vocabulary is primed.
+
+- Direction right whenever the change was heard: 7/10 clear matches (shorter/plucky, darker, less present, more
+  aggressive and present, sharper/nasal, fuller/less clear, more movement), 1 partial (phaser heard as "echo,
+  more distant", not as wider), 1 not heard (LFO tremolo on a pad, measured as a much slower attack).
+- Three of our feature labels don't match what was heard: an S&H LFO on the filter is measured as "distinct
+  echoes" (heard: fluctuating movement); vibrato (LFO → pitch) is measured as "more noise between the harmonics"
+  (heard: detuning, stretching); pre-filter drive is measured as "less noise between the harmonics" (heard: the
+  driven sound is grittier). The synthetic requests for such edits would ask for the wrong thing; a concrete case of
+  "words are not audio features" (above).
+- Answers are long, comparative descriptions ("B is much more X than A", plus use cases like "would use it as a
+  pad"), unlike the one-sentence synthetic requests. Rewriting into a request is easy when A and B are named, but the
+  request split step must keep the core change and drop the commentary.
+- Whisper slips on synth words ("heat" for hit, "whiter" for wider, "plaque" for pluck); check transcripts by hand.
+- **Fix applied (2026-11-29, quick version).** knobs.guard_artifacts, used wherever an edit is measured (generation,
+  label time, --recheck-only, evaluate.Scorer): echo counts only if the edit touches a delay/reverb, send level or
+  amp envelope knob (on top of the old "no echo without delay/reverb" rule); a noisiness rise from added pitch
+  modulation (vibrato) and a noisiness fall from more drive are zeroed. On the pilot pairs it removes exactly the
+  three wrong readings, and a real delay edit keeps its echo. Re-check of all runs: kept 1,427 -> 1,397 (30 dropped:
+  ~14 vibrato, ~6 drive, ~12 echo; 4 of them val), 562 records (mostly unlabelled) now carry corrected effects.
+  Limits: these are rules about known detector errors, not new detectors; the vibrato itself is still not measured
+  (the pilot vibrato edit is now described only as "slightly brighter"), and drive has no "grit" measure. The proper
+  fix is better detectors in features.py before the final dataset (full re-measure).
