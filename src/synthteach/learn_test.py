@@ -50,7 +50,10 @@ VAL_RUNS = ["val_v1", "val_v2", "val_v3", "val_types"]
 # Test 2 (2026-11-26): do the new train labels help? (train_v3 = v3 mix, mostly transplant edits like val; test 1 had
 # 61% multi-knob train edits but only 11 transplants vs 43/90 in val, and still output 1 knob almost always.) The train order puts the examples
 # of test 1 (2026-11-24) first, so n = len(old) is ~test 1's train set and n = all adds the new labels on top.
-PREV_SPLIT = OUT / "2026-11-24" / "split.json"
+# Test 3 (2026-11-30): test 2's train examples first instead (n = len(old) = test 2's 948 minus later check drops,
+# the run that compares with 2b, so the change is the dead-knob cleanup), then the labels added since (n = all).
+# Tests 2 / 2b / 2c used the test-1 split here (2026-11-24/split.json).
+PREV_SPLIT = OUT / "2026-11-28" / "split.json"
 FORMATS = ["units"]  # test 1: units had lower val loss than raw at every size, same pass rate
 # Test 2b (2026-11-28): target lines start with the main change (evaluate.main_change, the knob behind what the
 # request asks for), the other knobs follow in stored order. Test 2 used the stored (block) order, where only 36% of
@@ -183,7 +186,7 @@ def _key(r: dict) -> str:
 
 
 def split(seed: int = 0) -> tuple[list[dict], list[dict], int, int]:
-    """-> train (test-1 examples first, then the new ones; each part shuffled), val, patches dropped, n old."""
+    """-> train (PREV_SPLIT's examples first, then the new ones; each part shuffled), val, patches dropped, n old."""
     train, val = load_examples(TRAIN_RUNS), load_examples(VAL_RUNS)
     clash = {r["patch_id"] for r in train} & {r["patch_id"] for r in val}
     train = [r for r in train if r["patch_id"] not in clash]
@@ -209,8 +212,9 @@ def _notebook(data_b64: str, n_train: int, n_val: int, sizes: list[int]) -> dict
                    f"{' / '.join(str(n) if n else 'all' for n in sizes)}, output format {' + '.join(FORMATS)}) "
                    f"and predicts {n_val} validation edits. Scoring happens on the Mac (it renders with Surge).\n\n"
                    "1. **Runtime → Change runtime type → T4 GPU** (should already be set).\n"
-                   "2. **Runtime → Run all.** About 1 hour; keep this tab open.\n"
-                   "3. At the end `predictions.json` downloads (to Downloads). Tell Claude it is there."),
+                   f"2. **Runtime → Run all.** About {len(sizes)} hour{'s' if len(sizes) > 1 else ''}; keep this tab open.\n"
+                   "3. At the end `predictions.json` downloads (to Downloads); if it does not, click the "
+                   "**Download predictions.json** link under the last cell. Tell Claude it is there."),
                 code("!pip -q uninstall -y torchao  # Colab's old torchao makes peft refuse to load; not needed here\n"
                      "!pip -q install peft\nimport os\n"
                      "os.environ['PYTORCH_CUDA_ALLOC_CONF'] = 'expandable_segments:True'  # less fragmentation\n"
@@ -223,14 +227,19 @@ def _notebook(data_b64: str, n_train: int, n_val: int, sizes: list[int]) -> dict
                 code(f"results = run(load_data(DATA), sizes={sizes}, formats={FORMATS})\n"
                      "try:  # Colab: download; Kaggle (run as Save Version): the file is in the version's Output tab\n"
                      "    from google.colab import files\n    files.download('predictions.json')\n"
-                     "except Exception as e:\n    print('predictions.json saved in', __import__('os').getcwd())"),
+                     "except Exception as e:\n    print('predictions.json saved in', __import__('os').getcwd())\n"
+                     "# backup link with the file inside it: works on Kaggle too, and after the session ends\n"
+                     "import base64\nfrom IPython.display import HTML, display\n"
+                     "b64 = base64.b64encode(open('predictions.json', 'rb').read()).decode()\n"
+                     "display(HTML(f'<a download=\"predictions.json\" href=\"data:application/json;base64,{b64}\" '\n"
+                     "             'style=\"font-size:18px\">Download predictions.json</a>'))"),
             ]}
 
 
 def export(out: Path) -> None:
     from transformers import AutoTokenizer
     train, val, clash, n_old = split()
-    sizes = [n for n in sorted({120, n_old}) if 0 < n < len(train)] + [0]  # 0 = all
+    sizes = ([n_old] if 0 < n_old < len(train) else []) + [0]  # 0 = all; test 3 drops n=120 (scaling seen in test 2)
     scorer = Scorer()
     rows = lambda recs: [dict(key=_key(r), input=make_io(r, scorer, "raw")[0], raw=make_io(r, scorer, "raw")[1],
                               units=make_io(r, scorer, "units")[1]) for r in recs]
@@ -247,7 +256,7 @@ def export(out: Path) -> None:
     tok = AutoTokenizer.from_pretrained(MODEL)
     lens = [len(tok(x["input"] + x["raw"])["input_ids"]) for x in data["train"]]
     multi = lambda recs: f"{sum(len(r['changes']) > 1 for r in recs) / max(len(recs), 1):.0%} multi-knob"
-    print(f"train {len(train)} = {n_old} from test 1 + {len(train) - n_old} new ({multi(train[n_old:])}); "
+    print(f"train {len(train)} = {n_old} from {PREV_SPLIT.parent.name} + {len(train) - n_old} new ({multi(train[n_old:])}); "
           f"sizes {sizes}; ({clash} patches shared with val dropped), val {len(val)} ({multi(val)}) "
           f"{dict(Counter(r['_run'] for r in val))}; tokens per example median {int(np.median(lens))}, "
           f"max {max(lens)}; data {len(blob) / 1e6:.1f} MB -> {out / 'learn_test_colab.ipynb'}")
