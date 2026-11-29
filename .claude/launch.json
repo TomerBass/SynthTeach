@@ -1,0 +1,12 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "pilot-ab",
+      "runtimeExecutable": "/Users/tomerbasan/Desktop/Repos/SynthTeach/.venv/bin/python",
+      "runtimeArgs": ["-m", "synthteach.pilot_test", "serve"],
+      "env": {"PYTHONPATH": "src", "PYTHONWARNINGS": "ignore"},
+      "port": 8765
+    }
+  ]
+}
