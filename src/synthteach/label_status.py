@@ -11,7 +11,7 @@ from collections import Counter
 from pathlib import Path
 
 RUNS = Path(__file__).resolve().parents[2] / "data" / "runs"
-AUDIO_DROPS = {"inaudible", "too_weak", "level_only", "echo_artifact"}
+AUDIO_DROPS = {"inaudible", "too_weak", "level_only", "echo_artifact", "measure_artifact"}
 
 
 def run_stats(d: Path) -> dict | None:

@@ -32,7 +32,7 @@ from . import features as F
 from .decompose import CHANGES, Breakdown, Part, check
 from .edits import Change, Edit
 from .fxp import SurgePatch
-from .knobs import KNOBS, OSC_DEFAULT_TAGS, OSC_KNOB_TYPE, PatchState, no_echo_without_space, parse_patch
+from .knobs import KNOBS, OSC_DEFAULT_TAGS, OSC_KNOB_TYPE, PatchState, guard_artifacts, parse_patch
 
 RUNS = Path("data/runs")
 OUT = Path("data/baselines")
@@ -168,7 +168,7 @@ class Scorer:
     def measure(self, rec: dict, changes: list[Change], research: bool) -> dict[str, float]:
         """Feature changes caused by `changes` (after - before, both measured now)."""
         b, a = self.features(rec, [], research), self.features(rec, changes, research)
-        d = no_echo_without_space(F.delta(b, a), self.patch(rec)[1], changes)
+        d = guard_artifacts(F.delta(b, a), self.patch(rec)[1], changes)
         if research:
             from .research_features import research_delta
             d.update(research_delta(b, a))

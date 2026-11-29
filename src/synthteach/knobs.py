@@ -617,3 +617,48 @@ def no_echo_without_space(d: dict[str, float], st: PatchState, changes=()) -> di
     if d.get("echo") and not has_space_fx(st, changes):
         d = {**d, "echo": 0.0}
     return d
+
+
+def _p(c) -> str:
+    return c["param"] if isinstance(c, dict) else c.param
+
+
+def _dir(c) -> int:
+    """+1 / -1: the change makes the knob's effect stronger / weaker (|value| for modulation depths)."""
+    old, new = (c["old"], c["new"]) if isinstance(c, dict) else (c.old, c.new)
+    if _p(c).startswith("mod_"):
+        old, new = abs(old), abs(new)
+    return (new > old) - (new < old)
+
+
+_ECHO_SOURCE = re.compile(r"^(fx_.*_(delay|reverb)|a_send_fx_|a_env1_)")
+_PITCH_MOD = re.compile(r"^mod_\w*pitch$")
+_DRIVE = re.compile(r"^(a_ws_drive|a_ws_type|a_level_pfg|fx_\w+_distortion_drive)$")
+
+
+def guard_artifacts(d: dict[str, float], st: PatchState, changes=()) -> dict[str, float]:
+    """Feature changes d without readings our detectors are known to get wrong (2026-11-29, Tomer's spoken A/B pilot:
+    3 of 10 edits were measured as something he did not hear). Applied wherever an edit is measured.
+      1. echo: zeroed without a delay/reverb in the patch (no_echo_without_space), and also when the edit touches
+         no delay/reverb, send level or amp envelope knob: other edits (e.g. a sample & hold LFO on the cutoff)
+         make steps after key-up that the echo detector reads as repeats (heard: movement).
+      2. vibrato: when the edit adds or deepens pitch modulation, a rise in 'noisiness' (noise between the
+         harmonics) is the pitch wobble smearing the harmonics (heard: detuning), so it is zeroed (and a fall when
+         the modulation is reduced).
+      3. drive: more drive (waveshaper / pre-filter gain / distortion) adds harmonics, so 'noisiness' falls,
+         although it sounds grittier, not cleaner; the noisiness change against the drive direction is zeroed."""
+    d = no_echo_without_space(d, st, changes)
+    ps = [_p(c) for c in changes]
+    if d.get("echo") and changes and not any(_ECHO_SOURCE.match(p) for p in ps):
+        d = {**d, "echo": 0.0}
+    n = d.get("noisiness", 0.0)
+    if n:
+        for c in changes:
+            p, s = _p(c), _dir(c)
+            if _PITCH_MOD.match(p) and s and n * s > 0:      # vibrato up -> noisiness up is the wobble
+                d = {**d, "noisiness": 0.0}
+                break
+            if _DRIVE.match(p) and s and n * s < 0:          # drive up -> noisiness down is the added harmonics
+                d = {**d, "noisiness": 0.0}
+                break
+    return d

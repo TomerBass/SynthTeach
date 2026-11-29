@@ -38,7 +38,7 @@ from .patch_table import canonical_patch, load_state
 from .cochange import MOVES_FILE, RANGES_FILE, load_block_stats, load_moves, load_ranges
 from .edits import MIXES, make_edits
 from .features import FEATURES, MIN_STRENGTH, audible, delta, describe, features, noise_thresholds, strength
-from .knobs import KNOBS, PatchState, no_echo_without_space, parse_patch
+from .knobs import KNOBS, PatchState, guard_artifacts, parse_patch
 from .render import SurgeRenderer
 from .text import edit_to_human, edit_to_text, patch_to_text
 
@@ -87,23 +87,30 @@ def sft_row(r: dict) -> dict:
                 style=r.get("style", ""), family=r["family"], source=r["source"])
 
 
+GUARD_VERSION = 2  # 1 = no echo without delay/reverb (2026-11-24); 2 = knobs.guard_artifacts (2026-11-29)
+
+
 def guard_echo(rec: dict, out: Path) -> bool:
-    """Apply knobs.no_echo_without_space to a record measured before that rule existed (2026-11-24), so its
-    request is not written from a false 'echo'. False = the edit is no longer clearly audible -> dropped."""
+    """Apply knobs.guard_artifacts to a record measured before its current rules existed, so its request is not
+    written (or checked) from a false 'echo' or 'noisiness' reading. False = the edit is no longer clearly audible
+    -> dropped. A record whose effect changed but stays audible keeps its new delta; --recheck-only then re-checks
+    its request against it (a request that asked for the false effect no longer matches)."""
     d, thr = rec["delta"], rec["thresholds"]
-    if abs(d.get("echo", 0.0)) < thr.get("echo", 5.0) or rec.get("echo_guard"):
+    if rec.get("artifact_guard") == GUARD_VERSION or all(
+            abs(d.get(k, 0.0)) < thr.get(k, float("inf")) for k in ("echo", "noisiness")):
         return True
     from .fxp import SurgePatch
     st = parse_patch(SurgePatch.load(out / "audio" / f"{rec['patch_id']}_before.fxp"), rec["category"])
-    nd = no_echo_without_space(d, st, rec["changes"])
-    rec["echo_guard"] = True
+    nd = guard_artifacts(d, st, rec["changes"])
+    rec.update(echo_guard=True, artifact_guard=GUARD_VERSION)
     if nd is d:
         return True
+    rec["delta_before_guard"] = d
     heard = audible(nd, thr)
     rec.update(delta=nd, audible=heard, effect=describe(nd, thr),
                effect_words=describe(nd, thr, numbers=False, max_items=6), strength=strength(nd, thr))
     if strength(nd, thr) < MIN_STRENGTH or heard == ["loudness"] or not heard:
-        rec.update(kept=False, drop_reason="echo_artifact")
+        rec.update(kept=False, drop_reason="echo_artifact" if d.get("echo") != nd.get("echo") else "measure_artifact")
         return False
     return True
 
@@ -148,9 +155,9 @@ def recheck(out: Path) -> None:
     pending = 0
     for rec in records:
         if not rec.get("request") or rec.get("drop_reason") in ("inaudible", "level_only", "too_weak",
-                                                                   "echo_artifact"):
+                                                                   "echo_artifact", "measure_artifact"):
             continue
-        if not guard_echo(rec, out):  # its only audible change was a false 'echo' (no delay/reverb)
+        if not guard_echo(rec, out):  # its only audible change was a false reading (knobs.guard_artifacts)
             continue
         if pending:  # quota ran out earlier in this pass: leave the rest for the next --recheck-only
             pending += 1
@@ -203,7 +210,7 @@ def remeasure(out: Path, research: bool = True) -> None:
         for rec in recs:
             after = r.render(SurgePatch.load(out / "audio" / f"{rec['id']}_after.fxp"))
             f1 = features(after, cfg)
-            d = no_echo_without_space(delta(f0, f1), st, rec["changes"])
+            d = guard_artifacts(delta(f0, f1), st, rec["changes"])
             heard = audible(d, thr)
             strong = strength(d, thr) >= MIN_STRENGTH
             audio_ok = strong and heard != ["loudness"]
@@ -368,7 +375,7 @@ def run(args: argparse.Namespace) -> None:
                 edited = edit.apply(canon).with_name(f"{canon.name} edit {j}")
                 after = r.render(edited)
                 f1 = features(after, cfg)
-                d = no_echo_without_space(delta(f0, f1), st, edit.changes)
+                d = guard_artifacts(delta(f0, f1), st, edit.changes)
                 if strength(d, thr) >= MIN_STRENGTH:
                     break
             heard = audible(d, thr)
