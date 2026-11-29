@@ -39,7 +39,7 @@ from pathlib import Path
 import numpy as np
 
 from .baselines import RANGES_FILE, Keyword, gold, load_ranges
-from .evaluate import METRICS, RUNS, Scorer, parse_edit_text, summarize
+from .evaluate import METRICS, RUNS, Scorer, main_change, parse_edit_text, summarize
 from .knobs import KNOBS
 from .text import edit_to_text, patch_to_text
 
@@ -52,6 +52,13 @@ VAL_RUNS = ["val_v1", "val_v2", "val_v3", "val_types"]
 # of test 1 (2026-11-24) first, so n = len(old) is ~test 1's train set and n = all adds the new labels on top.
 PREV_SPLIT = OUT / "2026-11-24" / "split.json"
 FORMATS = ["units"]  # test 1: units had lower val loss than raw at every size, same pass rate
+# Test 2b (2026-11-28): target lines start with the main change (evaluate.main_change, the knob behind what the
+# request asks for), the other knobs follow in stored order. Test 2 used the stored (block) order, where only 36% of
+# multi-knob targets started with the main change and LoRA put amp attack first in 73/323 answers (11 asked for it).
+MAIN_FIRST = True
+# Test 2c (2026-11-29): leave out the target changes that make no audible difference in that patch (dead_knobs.py,
+# leave-one-out render). The patch input and the request stay the same; only the target loses those lines.
+DROP_DEAD = True
 MODEL = "Qwen/Qwen2.5-1.5B-Instruct"
 SYSTEM = ("You edit Surge XT synth patches. Given a request and the current patch, reply with the knob changes, "
           "one per line as 'param: old -> new', then 'Explanation:' and two sentences on what changed and what "
@@ -81,10 +88,29 @@ def edit_units(changes: list[dict]) -> str:
                      for c in changes)
 
 
+@lru_cache(maxsize=1)
+def _dead() -> dict[str, list[str]]:
+    from .dead_knobs import load
+    return load()
+
+
+def ordered(rec: dict) -> list[dict]:
+    """The edit's changes, main change first (if MAIN_FIRST), the rest in their stored order; with DROP_DEAD,
+    changes that dead_knobs found inaudible in this patch (leave-one-out) are left out (never the main change)."""
+    ch = rec["changes"]
+    if DROP_DEAD:
+        dead = set(_dead().get(_key(rec), []))
+        ch = [c for c in ch if c["param"] not in dead]
+    if not MAIN_FIRST or len(ch) < 2:
+        return ch
+    m = main_change(rec)
+    return [m] + [c for c in ch if c["param"] != m["param"]]
+
+
 def make_io(rec: dict, scorer: Scorer, fmt: str) -> tuple[str, str]:
     _, st = scorer.patch(rec)
     inp = f"Request: {rec['request']}\n\n{patch_to_text(st, 'structured')}"
-    ch = rec["changes"]
+    ch = ordered(rec)
     edit = edit_to_text([(c["param"], c["old"], c["new"]) for c in ch]) if fmt == "raw" else edit_units(ch)
     return inp, f"{edit}\n\nExplanation: {rec['explanation']}"
 
@@ -207,7 +233,8 @@ def export(out: Path) -> None:
     rows = lambda recs: [dict(key=_key(r), input=make_io(r, scorer, "raw")[0], raw=make_io(r, scorer, "raw")[1],
                               units=make_io(r, scorer, "units")[1]) for r in recs]
     data = dict(model=MODEL, system=SYSTEM, train=rows(train), val=rows(val),
-                export=dict(date=time.strftime("%Y-%m-%d %H:%M"), train_runs=TRAIN_RUNS, val_runs=VAL_RUNS))
+                export=dict(date=time.strftime("%Y-%m-%d %H:%M"), train_runs=TRAIN_RUNS, val_runs=VAL_RUNS,
+                            main_first=MAIN_FIRST, drop_dead=DROP_DEAD))
     out.mkdir(parents=True, exist_ok=True)
     blob = gzip.compress(json.dumps(data).encode())
     (out / "learn_data.json.gz").write_bytes(blob)
