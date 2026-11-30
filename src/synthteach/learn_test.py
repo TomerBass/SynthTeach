@@ -54,6 +54,9 @@ VAL_RUNS = ["val_v1", "val_v2", "val_v3", "val_types"]
 # the run that compares with 2b, so the change is the dead-knob cleanup), then the labels added since (n = all).
 # Tests 2 / 2b / 2c used the test-1 split here (2026-11-24/split.json).
 PREV_SPLIT = OUT / "2026-11-28" / "split.json"
+# 2026-11-30: val labelling continues (val_v2), so the learning tests keep PREV_SPLIT's val examples; new val
+# labels would otherwise change the val set between tests and break the comparisons.
+FREEZE_VAL = True
 FORMATS = ["units"]  # test 1: units had lower val loss than raw at every size, same pass rate
 # Test 2b (2026-11-28): target lines start with the main change (evaluate.main_change, the knob behind what the
 # request asks for), the other knobs follow in stored order. Test 2 used the stored (block) order, where only 36% of
@@ -188,6 +191,9 @@ def _key(r: dict) -> str:
 def split(seed: int = 0) -> tuple[list[dict], list[dict], int, int]:
     """-> train (PREV_SPLIT's examples first, then the new ones; each part shuffled), val, patches dropped, n old."""
     train, val = load_examples(TRAIN_RUNS), load_examples(VAL_RUNS)
+    prev_val = set(json.loads(PREV_SPLIT.read_text()).get("val", [])) if PREV_SPLIT.exists() else set()
+    if FREEZE_VAL and prev_val:  # same val examples as PREV_SPLIT (those still passing their check)
+        val = [r for r in val if _key(r) in prev_val]
     clash = {r["patch_id"] for r in train} & {r["patch_id"] for r in val}
     train = [r for r in train if r["patch_id"] not in clash]
     prev = set(json.loads(PREV_SPLIT.read_text())["train"]) if PREV_SPLIT.exists() else set()

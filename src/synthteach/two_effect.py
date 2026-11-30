@@ -154,17 +154,19 @@ def build_run(split: str, recs: list[dict], attrib: dict[str, dict]) -> Path:
         x = {k: v for k, v in r.items() if k not in DROP_FIELDS}
         x.update(src_run=r["_run"], kept=False, drop_reason="llm_quota",
                  two_effects=a["two_effects"], two_contrib=a["two_contrib"])
-        src = RUNS / r["_run"] / "audio"
-        _link(src / f"{r['patch_id']}_before.fxp", out / "audio" / f"{r['patch_id']}_before.fxp")
-        _link(src / f"{r['patch_id']}_before.wav", out / "audio" / f"{r['patch_id']}_before.wav")
-        _link(src / f"{r['id']}_after.fxp", out / "audio" / f"{r['id']}_after.fxp")
         new.append(x)
-    # ids repeat across source runs: make them unique inside this run
+    # ids repeat across source runs: make them unique inside this run (src_id keeps the original)
     ids = Counter(r["id"] for r in old)
     for x in new:
+        x["src_id"] = x["id"]
         if ids[x["id"]]:
             x["id"] = f"{x['src_run']}-{x['id']}"
         ids[x["id"]] += 1
+    for x in old + new:  # audio files under this run's ids (also repairs links of earlier builds)
+        src = RUNS / x["src_run"] / "audio"
+        _link(src / f"{x['patch_id']}_before.fxp", out / "audio" / f"{x['patch_id']}_before.fxp")
+        _link(src / f"{x['patch_id']}_before.wav", out / "audio" / f"{x['patch_id']}_before.wav")
+        _link(src / f"{x.get('src_id', x['id'].split('-', 1)[-1])}_after.fxp", out / "audio" / f"{x['id']}_after.fxp")
     tmp = out / "examples.jsonl.tmp"
     tmp.write_text("".join(json.dumps(r) + "\n" for r in old + new))
     tmp.replace(ex)

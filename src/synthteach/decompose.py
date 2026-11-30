@@ -10,9 +10,21 @@
       yes       moved audibly in the asked direction
       opposite  moved audibly the other way
       no        no audible change
-   verdict: match   = every main part yes (a "likely" part may fail: it is the LLM's guess, not the request)
-            partly  = at least one part yes, no main part opposite
+   verdict, rule "main_ask" (data filtering since 2026-11-30, DATA_RULE): the main ask happened and nothing
+   asked moved the other way.
+            match   = among the measurable main parts, at least one yes and none opposite; when no main part is
+                      measurable, the "likely" parts take their place. A main part that did not move ("no") no
+                      longer blocks: the checker LLM often adds musts the request did not clearly ask for.
+            partly  = at least one part yes, no main part opposite (but not a match)
             no      = otherwise
+   (before: match = every main part yes. Tomer judged 19 of 30 such dropped requests fair by ear,
+    data/listening/dropped_check_results_2026-11-30.json; he prefers keeping unusual wording over strictness.)
+   Unmeasurable (main_ask only): a band level masked in both sounds (features.BAND_FLOOR -> delta exactly 0) or
+   a saturated published rating (ac_*) reading exactly 0 says nothing, so it does not count.
+   Rule "all_main" (default) = the old rule, kept for scoring model predictions (learn_test, evaluate), so
+   learning-test results stay comparable with the tests before 2026-11-30.
+   Reverb parts (more_reverb / less_reverb) are checked against wet.py (reverb switched off vs on), measured on
+   demand by the caller (delta["wet"]); before 2026-11-30 against ac_reverb, which is stuck at 1 for most patches.
 The measurable list grows with the features (docs/sound_descriptors.md).
 """
 from __future__ import annotations
@@ -77,8 +89,9 @@ CHANGES = {
     "less_rough": ("mq_roughness_asper", -1, "smoother, less rough (psychoacoustic roughness)"),
     "sharper": ("mq_sharpness_acum", +1, "sharper, more cutting (psychoacoustic sharpness)"),
     "less_sharp": ("mq_sharpness_acum", -1, "less sharp, softer top (psychoacoustic sharpness)"),
-    "more_reverb": ("ac_reverb", +1, "more reverberant, more room (published 'reverb' model)"),
-    "less_reverb": ("ac_reverb", -1, "less reverberant, drier (published 'reverb' model)"),
+    # feature "wet" since 2026-11-30 (wet.py); the meaning text is unchanged so cached LLM breakdowns stay valid
+    "more_reverb": ("wet", +1, "more reverberant, more room (published 'reverb' model)"),
+    "less_reverb": ("wet", -1, "less reverberant, drier (published 'reverb' model)"),
     "more_echo": ("echo", +1, "distinct repeats (echoes) after each note"),
     "less_echo": ("echo", -1, "fewer or weaker echoes after each note"),
     "more_vibrato": ("vibrato", +1, "the PITCH wobbles (vibrato; unstable, warbly, seasick or wavering pitch)"),
@@ -101,6 +114,9 @@ CHANGES = {
     "cleaner": ("noisiness", -1, "cleaner, purer tone, less noise between the harmonics"),
 }
 _ID = {(f, d): k for k, (f, d, _) in CHANGES.items()}
+_ID.update({("ac_reverb", +1): "more_reverb", ("ac_reverb", -1): "less_reverb"})  # the old reverb reading
+DATA_RULE = "main_ask"  # rule for keeping generated examples (pipeline); scoring uses check()'s default
+_ZERO_MEANS_UNMEASURED = ("sub", "bass", "lowmid", "mid", "uppermid", "presence", "air")  # + every ac_* rating
 
 PROMPT = """You translate how musicians describe a change to a synth sound into measurable changes.
 
@@ -170,24 +186,36 @@ def decompose(phrase: str, llm) -> Breakdown:
     return parse(phrase, llm.complete(build_prompt(phrase), temperature=0.0, reasoning="medium"))
 
 
-def check(b: Breakdown, delta: dict[str, float], thresholds: dict[str, float]) -> tuple[str, list[tuple[Part, str, float]], float]:
+def check(b: Breakdown, delta: dict[str, float], thresholds: dict[str, float],
+          rule: str = "all_main") -> tuple[str, list[tuple[Part, str, float]], float]:
     """Verdict, per-part (part, status, ratio to threshold in the asked direction), and a ranking score."""
     rows, score = [], 0.0
     for p in b.parts:
+        if p.feature == "wet" and "wet" not in delta and rule == "all_main":
+            p = Part("ac_reverb", p.direction, p.weight)  # the old reading, for analyses of older results
         from .features import THRESHOLDS
         from .research_features import R_THRESHOLDS
         if p.feature not in delta:  # e.g. a research rating not computed for this (older) record
             rows.append((p, "unmeasured", 0.0))
             continue
-        thr = thresholds.get(p.feature) or THRESHOLDS.get(p.feature) or R_THRESHOLDS[p.feature]
+        if rule == "main_ask" and delta[p.feature] == 0.0 and (
+                p.feature in _ZERO_MEANS_UNMEASURED or p.feature.startswith("ac_")):
+            rows.append((p, "unmeasured", 0.0))  # masked band / saturated rating: can't tell
+            continue
+        from .wet import THRESHOLD as WET_THR
+        thr = (thresholds.get(p.feature) or THRESHOLDS.get(p.feature) or R_THRESHOLDS.get(p.feature)
+               or {"wet": WET_THR}[p.feature])
         r = p.direction * delta[p.feature] / thr  # >0 = moved the asked way
         status = "yes" if r >= 1 else "opposite" if r <= -1 else "no"
         rows.append((p, status, r))
         score += (1.0 if p.weight == "main" else 0.5) * max(min(r, 5), -5)
     main = [s for p, s, _ in rows if p.weight == "main" and s != "unmeasured"]
+    asked = main or [s for p, s, _ in rows if p.weight == "likely" and s != "unmeasured"]
     if not [r for r in rows if r[1] != "unmeasured"]:
         verdict = "no" if not rows else "partly"
-    elif main and all(s == "yes" for s in main):
+    elif rule == "all_main" and main and all(s == "yes" for s in main):
+        verdict = "match"
+    elif rule == "main_ask" and "yes" in asked and "opposite" not in asked:
         verdict = "match"
     elif any(s == "yes" for _, s, _ in rows) and "opposite" not in main:
         verdict = "partly"

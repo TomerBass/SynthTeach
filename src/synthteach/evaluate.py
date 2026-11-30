@@ -195,8 +195,9 @@ class Scorer:
         row["pred_family"] = KNOBS[pm.param].family
         row["family"] = any(KNOBS[c.param].family == row["gold_family"] and c.new != c.old for c in changes)
 
-        parts = tuple(Part(CHANGES[p["id"]][0], CHANGES[p["id"]][1], p["weight"])
-                      for p in rec["check_parts"] if p["id"] in CHANGES)
+        # scoring keeps the pre-2026-11-30 reverb reading (ac_reverb), so learning-test results stay comparable
+        parts = tuple(Part({"wet": "ac_reverb"}.get(CHANGES[p["id"]][0], CHANGES[p["id"]][0]), CHANGES[p["id"]][1],
+                           p["weight"]) for p in rec["check_parts"] if p["id"] in CHANGES)
         research = any(p.weight == "main" and p.feature.startswith(("ac_", "mq_")) for p in parts)
         d = self.measure(rec, changes, research)
         thr = rec["thresholds"]

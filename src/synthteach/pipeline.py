@@ -115,6 +115,22 @@ def guard_echo(rec: dict, out: Path) -> bool:
     return True
 
 
+_WET = None
+
+
+def add_wet(rec: dict, out: Path, b) -> None:
+    """Reverb parts are checked against wet.py (reverb off vs on), measured on demand and stored in the record."""
+    global _WET
+    if "wet" in rec["delta"] or not any(p.feature == "wet" for p in b.parts):
+        return
+    from .wet import THRESHOLD, Wet
+    _WET = _WET or Wet()
+    d = _WET.delta(out, rec)
+    if d is not None:
+        rec["delta"] = {**rec["delta"], "wet": round(d, 2)}
+        rec["thresholds"] = {**rec["thresholds"], "wet": THRESHOLD}
+
+
 def two_effect_covered(rec: dict, rows) -> bool:
     """Two-effect records (two_effect.py): the request must ask for both families' results. A satisfied main part
     counts for a family only when that family alone moved its feature the asked way (>= 1 x threshold), so one
@@ -131,11 +147,11 @@ def two_effect_covered(rec: dict, rows) -> bool:
     return {e["family"] for e in rec["two_effects"]} <= covered
 
 
-def label(rec: dict, writer, seed: int) -> None:
+def label(rec: dict, writer, seed: int, out: Path | None = None) -> None:
     """LLM part for one audibly-kept record: write REQUEST/EXPLANATION, then check the request against the
     measurements (request -> measurable changes -> compare with this edit's feature changes).
     Only a full "match" stays kept. Raises L.QuotaExhausted when every provider is out of quota."""
-    from .decompose import check, decompose
+    from .decompose import DATA_RULE, check, decompose
     style = L.pick_style(random.Random(f"{seed}-{rec['id']}-style"))
     hrng = random.Random(f"{seed}-{rec['id']}-hints")  # timbre lexicon on half the records (A/B, see llm.py)
     hint_arm = hrng.random() < L.HINT_SHARE
@@ -154,7 +170,9 @@ def label(rec: dict, writer, seed: int) -> None:
     rec.update(request=parsed[0], explanation=parsed[1], llm=writer.name,
                banned_used=L.banned_words_used(parsed[0]))
     b = decompose(parsed[0], writer)
-    verdict, rows, _ = check(b, rec["delta"], rec["thresholds"])
+    if out is not None:
+        add_wet(rec, out, b)
+    verdict, rows, _ = check(b, rec["delta"], rec["thresholds"], rule=DATA_RULE)
     rec.update(check=verdict, check_model=writer.name, uncovered=b.uncovered, unchecked=bool(b.uncovered),
                check_parts=[dict(id=pt.id, weight=pt.weight, status=st, ratio=round(x, 2)) for pt, st, x in rows])
     if verdict != "match":
@@ -167,7 +185,7 @@ def label(rec: dict, writer, seed: int) -> None:
 
 def recheck(out: Path) -> None:
     """Re-run only the request check (e.g. after changing decompose.py) on an existing run; requests are kept."""
-    from .decompose import check, decompose
+    from .decompose import DATA_RULE, check, decompose
     writer = L.LLM.from_env()
     records = [json.loads(l) for l in (out / "examples.jsonl").open()]
     pending = 0
@@ -188,8 +206,9 @@ def recheck(out: Path) -> None:
             rec["recheck_pending"] = True
             continue
         rec.pop("recheck_pending", None)
-        thr = rec.get("thresholds") or noise_thresholds(rec["noise"])
-        verdict, rows, _ = check(b, rec["delta"], thr)
+        rec["thresholds"] = rec.get("thresholds") or noise_thresholds(rec["noise"])
+        add_wet(rec, out, b)
+        verdict, rows, _ = check(b, rec["delta"], rec["thresholds"], rule=DATA_RULE)
         rec.update(check=verdict, check_model=writer.name, uncovered=b.uncovered, unchecked=bool(b.uncovered),
                    check_parts=[dict(id=pt.id, weight=pt.weight, status=st, ratio=round(x, 2)) for pt, st, x in rows])
         both = two_effect_covered(rec, rows)
@@ -334,7 +353,7 @@ def run(args: argparse.Namespace) -> None:
         if not guard_echo(rec, out):
             return
         try:
-            label(rec, writer, args.seed)
+            label(rec, writer, args.seed, out)
         except L.QuotaExhausted as e:
             llm_out = True
             print(f"   LLM quota used up -> the rest waits for the next run ({e})")
