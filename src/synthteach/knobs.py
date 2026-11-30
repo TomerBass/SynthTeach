@@ -634,6 +634,7 @@ def _dir(c) -> int:
 _ECHO_SOURCE = re.compile(r"^(fx_.*_(delay|reverb)|a_send_fx_|a_env1_)")
 _PITCH_MOD = re.compile(r"^mod_\w*pitch$")
 _DRIVE = re.compile(r"^(a_ws_drive|a_ws_type|a_level_pfg|fx_\w+_distortion_drive)$")
+_UNISON = re.compile(r"^a_osc\d_(param[56]|string_detune2)$")  # unison voices / detune
 
 
 def guard_artifacts(d: dict[str, float], st: PatchState, changes=()) -> dict[str, float]:
@@ -646,7 +647,11 @@ def guard_artifacts(d: dict[str, float], st: PatchState, changes=()) -> dict[str
          harmonics) is the pitch wobble smearing the harmonics (heard: detuning), so it is zeroed (and a fall when
          the modulation is reduced).
       3. drive: more drive (waveshaper / pre-filter gain / distortion) adds harmonics, so 'noisiness' falls,
-         although it sounds grittier, not cleaner; the noisiness change against the drive direction is zeroed."""
+         although it sounds grittier, not cleaner; the noisiness change against the drive direction is zeroed.
+      4. unison (2026-11-30, with the new noisiness detector): many voices with wide detune fill the gaps between
+         the harmonics on real Surge patches, so 'noisiness' rises; people hear thicker / chorused (measured by
+         spread and beating), not noisier. A noisiness change in the direction of a unison voices / detune change
+         is zeroed."""
     d = no_echo_without_space(d, st, changes)
     ps = [_p(c) for c in changes]
     if d.get("echo") and changes and not any(_ECHO_SOURCE.match(p) for p in ps):
@@ -659,6 +664,9 @@ def guard_artifacts(d: dict[str, float], st: PatchState, changes=()) -> dict[str
                 d = {**d, "noisiness": 0.0}
                 break
             if _DRIVE.match(p) and s and n * s < 0:          # drive up -> noisiness down is the added harmonics
+                d = {**d, "noisiness": 0.0}
+                break
+            if _UNISON.match(p) and s and n * s > 0:         # more voices / detune -> noisiness up is the detune
                 d = {**d, "noisiness": 0.0}
                 break
     return d

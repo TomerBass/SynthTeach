@@ -9,12 +9,14 @@ Spectrum (S)        loudness, brightness (centroid), tilt (dB/oct), rolloff (95 
                     sticks out above its neighbours)
 Harmonics (H)       fundamental (dB share of h1), oddeven (dB odd vs even), harmslope (dB per octave of
                     harmonic number), richness (log2 count of harmonics within 60 dB), spread (log2 cents:
-                    how smeared each harmonic is = detune/unison/chorus), noisiness (dB between vs on harmonics)
+                    how smeared each harmonic is = detune/unison/chorus), noisiness (dB: noise floor in the middle
+                    of the gaps between harmonics 1-5 vs the harmonics; rebuilt 2026-11-30, see _noisiness)
 Envelope (T)        attack, decay, sustain, release (log2 s / dB), tail (dB energy after note-off),
                     echo (0..40: level of delay-like repeats after key-up, re the held note; 0 = none or < -40 dB)
 Evolution/mod (E/M) onset_bright (oct: start of note vs held part), sweep_time (log2 s of that brightness
-                    excess), movement (std of brightness), tremolo (dB level pulsing), beating (dB pulsing
-                    inside harmonics, with the common level pulsing removed), vibrato (cents of pitch wobble)
+                    excess; NaN = not measured when there is no burst, since 2026-11-30), movement (std of brightness),
+                    tremolo (dB level pulsing), beating (dB pulsing inside harmonics, with the common level pulsing
+                    removed), vibrato (cents of the pitch wobble all harmonics share; fixed 2026-11-30, see _vibrato)
 Stereo (W)          width (dB side/mid), correlation (L-R)
 
 Harmonic features need a clear pitch; they are NaN when there isn't one, and a NaN delta counts as
@@ -35,6 +37,8 @@ BANDS = {"sub": (20, 60), "bass": (60, 250), "lowmid": (250, 500), "mid": (500, 
          "uppermid": (2000, 4000), "presence": (4000, 8000), "air": (8000, 20000)}
 BAND_FLOOR = -30.0  # a band quieter than this (dB of total) in both sounds is masked: its change is ignored
 BAND_FLOORS = {"sub": -20.0}  # the ear is much less sensitive below 60 Hz
+NOISE_FLOOR = -50.0  # noisiness below this in both sounds: noise far under the tone, inaudible either way;
+                     # its change is ignored (synthetic: white noise 40 dB under a saw reads about -57)
 
 THRESHOLDS = {
     # spectrum
@@ -43,7 +47,9 @@ THRESHOLDS = {
     "loudness": 2.0, "brightness": 0.05, "tilt": 1.0, "rolloff": 0.25,
     **{b: 2.0 for b in BANDS}, "resonance": 1.8,
     # harmonics
-    "fundamental": 2.0, "oddeven": 3.0, "harmslope": 2.0, "richness": 0.32, "spread": 0.3, "noisiness": 0.5,
+    "fundamental": 2.0, "oddeven": 3.0, "harmslope": 2.0, "richness": 0.32, "spread": 0.3,
+    # noisiness: new detector 2026-11-30 (noise floor between the harmonics, dB); 3 dB is a first guess, to check by ear
+    "noisiness": 3.0,
     # envelope and space
     "attack": 0.5, "decay": 0.32, "sustain": 2.0, "release": 1.9, "tail": 3.0, "echo": 5.0,
     # evolution / modulation
@@ -106,39 +112,75 @@ def _pick_f0(P: np.ndarray, freqs: np.ndarray, note: int) -> tuple[float, float]
     return cands[-1], fracs[-1]
 
 
-def _noisiness(mono: np.ndarray, sr: int, note: int, loud_frac: float = 30.0) -> float:
-    """Inharmonic-to-harmonic energy ratio (dB) on the loud frames of a held note.
+def _period(mono: np.ndarray, sr: int, note: int, t_full_s: float) -> tuple[float, float]:
+    """(f0 in Hz, periodicity) of the held part from short-time autocorrelation (as Praat's pitch tracker,
+    Boersma 1993): the note's nominal period or an octave either side (sub oscillators, transposed layers),
+    whichever is clearly most periodic; periodicity = median normalized autocorrelation peak over 12 frames
+    (1 = perfectly periodic). Used to gate the vibrato detector: vibrato smears the long-term spectrum, so the
+    spectrum-based pitch clarity (_pick_f0) called a clear vibrato "no pitch" and vibrato came out NaN."""
+    seg = mono[int(t_full_s * sr):][: int(1.0 * sr)]
+    f_note = 440 * 2 ** ((note - 69) / 12)
+    if len(seg) < int(0.1 * sr) or not np.any(seg):
+        return f_note, 0.0
 
-    The harmonic grid (f0/2, so a sub-octave oscillator still counts as harmonic) is re-fitted in every 85 ms
-    frame within +-60 cents, so a vibrato, pitch drift or LFO on pitch stays 'on the grid' instead of smearing
-    energy between harmonics (with one fixed grid over a long window, a 0.3 st vibrato read as +12 dB 'noise').
-    The tolerance around each harmonic (>= 1.5 bins = 17.6 Hz, or 2.5 % ~ 43 cents) also keeps tremolo
-    sidebands and normal unison detune 'harmonic'. Per-bin average energies, so the count of bins doesn't matter."""
+    def acf(x: np.ndarray, n: int) -> np.ndarray:
+        w = np.hanning(len(x))
+        nfft = 1 << int(np.ceil(np.log2(2 * len(x))))
+        a = np.fft.irfft(np.abs(np.fft.rfft((x - x.mean()) * w, nfft)) ** 2)[:n]
+        aw = np.fft.irfft(np.abs(np.fft.rfft(w, nfft)) ** 2)[:n]
+        return (a / (a[0] + EPS)) / (aw / aw[0])
+
+    best = None
+    for k in (-1, 0, 1):
+        T = sr / f_note * 2.0 ** k
+        frame = int(max(4.5 * T, 0.015 * sr))
+        lo, hi = int(T / 2 ** 0.25), int(T * 2 ** 0.25) + 1
+        if 2 * frame > len(seg) or hi + 2 >= frame // 2:
+            continue
+        rs = [float(acf(seg[s:s + frame], hi + 2)[lo:hi].max())
+              for s in range(0, len(seg) - frame, max((len(seg) - frame) // 12, 1))]
+        score = float(np.median(rs))
+        if best is None or score > best[1] + 0.02:  # shorter periods first; a longer one must be clearly better
+            best = (sr / T, score)
+    return best if best else (f_note, 0.0)
+
+
+def _noisiness(mono: np.ndarray, sr: int, f0: float) -> float:
+    """Noise floor between the harmonics vs the harmonics themselves, dB (2026-11-30, replaces a per-frame
+    harmonic-grid detector that read unison detune and vibrato as noise and barely saw added noise:
+    docs/feature_audit.md). Same idea as a harmonics-to-noise ratio (de Krom 1993; Timbre Toolbox 'noisiness'),
+    measured on a fine long-term spectrum (32768-point, Blackman-Harris window: its low sidelobes keep a strong
+    partial from leaking into the gaps):
+      noise  = per harmonic h = 1..5 (below 6 kHz), the 20th percentile of the power in the middle of the gap to
+               the next harmonic, (h + 0.35)..(h + 0.65) x f0, times the bins in one harmonic spacing;
+      tone   = the power in each harmonic's cell (h +- 0.5) x f0, which includes its detuned copies.
+    Unison detune and vibrato smear a low harmonic by a fraction of f0 (h = 5 at +-85 cents: +-0.25 f0), so the
+    middle of the gaps stays clean; discrete extra partials (a sub oscillator, FM sidebands) fill only a few bins
+    and the low percentile ignores them. Broadband noise raises the whole floor.
+    Synthetic checks (scratch test, 2026-11-30): clean saw -92 dB; + white noise 40 / 30 / 20 dB down -56 / -46 /
+    -35; 7-voice unison +-60 cents -86; vibrato +-55 cents, a sub-octave square and tanh drive stay near the
+    clean value."""
     import librosa
-    n_fft, hop = 4096, 1024
-    skip = int(0.1 * sr)  # leave out the onset: its click is broadband and dominates fast-decaying notes
-    S = np.abs(librosa.stft(mono[skip:], n_fft=n_fft, hop_length=hop, center=False)) ** 2
-    if S.shape[1] == 0:
-        return 0.0
-    frame_db = 10 * np.log10(S.sum(0) + EPS)
-    S = S[:, frame_db > frame_db.max() - loud_frac]
+    n_fft = 32768
+    if len(mono) < n_fft:
+        mono = np.pad(mono, (0, n_fft - len(mono)))
+    S = np.abs(librosa.stft(mono, n_fft=n_fft, hop_length=n_fft // 4, center=False, window="blackmanharris")) ** 2
+    e = 10 * np.log10(S.sum(0) + EPS)
+    P = S[:, e > e.max() - 30].mean(1)
     freqs = librosa.fft_frequencies(sr=sr, n_fft=n_fft)
     df = freqs[1] - freqs[0]
-    grid0 = 440 * 2 ** ((note - 69) / 12) / 2
-    band = (freqs >= 0.75 * grid0) & (freqs <= 8000)
-    masks = []
-    for cents in np.arange(-60, 61, 5):  # candidate grids around the nominal pitch
-        g = grid0 * 2 ** (cents / 1200)
-        dist = np.abs(freqs - np.round(freqs / g) * g)
-        tol = np.minimum(np.maximum(1.5 * df, 0.025 * freqs), 0.25 * g)
-        masks.append(band & (dist <= tol))
-    masks = np.array(masks, dtype=float)                   # (grids, bins)
-    best = (masks @ S).argmax(0)                           # per frame: the grid holding the most energy
-    on = masks[best].T.astype(bool)                        # (bins, frames)
-    off = band[:, None] & ~on
-    e_on = S[on].sum() / max(on.sum(), 1)
-    e_off = S[off].sum() / max(off.sum(), 1)
-    return float(np.clip(_db(e_off) - _db(e_on), -80, 10))
+    noise = tone = 0.0
+    for h in range(1, 6):
+        if (h + 1) * f0 > 6000:
+            break
+        gap = P[(freqs >= (h + 0.35) * f0) & (freqs <= (h + 0.65) * f0)]
+        if len(gap) < 8:
+            return np.nan  # spectrum too coarse for this pitch
+        noise += np.percentile(gap, 20) * f0 / df
+        tone += P[np.abs(freqs - h * f0) < 0.5 * f0].sum()
+    if tone <= 0:
+        return np.nan
+    return float(np.clip(_db(noise / tone), -100, 20))
 
 
 _HARM = ("fundamental", "oddeven", "harmslope", "richness", "resonance", "spread")
@@ -230,14 +272,19 @@ def _echo(tail: np.ndarray, sr: int, held_db: float) -> float:
     return float(np.clip(seg[i] - held_db + 40, 0, 40))
 
 
-def _vibrato(mono: np.ndarray, sr: int, f0: float, clarity: float, t_full_s: float) -> float:
+def _vibrato(mono: np.ndarray, sr: int, f0: float, periodicity: float, t_full_s: float) -> float:
     """Pitch wobble: track the energy-weighted centre frequency of each of the 3 strongest harmonics
-    (200 Hz-3 kHz), remove each one's slow trend (0.4 s running median), and measure the peak-to-peak depth of
-    their average in cents, scaled by how well the three agree (mean pairwise correlation): a real vibrato moves
-    all harmonics together, while detuned copies or a sweeping filter make each one wander on its own."""
+    (200 Hz-3 kHz), remove each one's slow trend (0.4 s running median), and measure the peak-to-peak depth (cents)
+    of the part all three share: a real vibrato moves all harmonics together, while detuned copies make each one
+    wander on its own. A sweeping resonant filter also shifts the tracks together, but it makes the harmonics'
+    levels swing together too, so that case is discounted.
+    Synthetic checks (2026-11-30; true peak-to-peak 10 / 30 / 110 cents): 7.5 / 22.5 / 86; +-55 cents under a
+    7-voice unison 80; unison alone 0; resonant sweeps (Q 4-12, 1-6 Hz) <= 7, threshold 8."""
     import librosa
     from scipy.ndimage import median_filter
-    if clarity < 0.5:
+    # 2026-11-30: gate on time-domain periodicity (_period); the old gate, spectral pitch clarity, is
+    # destroyed by the very vibrato it should measure (NaN before and after on the pilot vibrato pair)
+    if periodicity < 0.5:
         return np.nan
     n_fft, hop = 4096, 256
     P = np.abs(librosa.stft(mono, n_fft=n_fft, hop_length=hop)) ** 2 + 1e-14
@@ -245,34 +292,47 @@ def _vibrato(mono: np.ndarray, sr: int, f0: float, clarity: float, t_full_s: flo
     hs = [h for h in range(1, 40) if 200 <= h * f0 <= 3000]
     if not hs:
         return np.nan
-    hs = sorted(hs, key=lambda h: -P[np.abs(freqs - h * f0) < 0.3 * f0].mean())[:3]
     t = np.arange(P.shape[1])
     level = 10 * np.log10(P.sum(0))
     use = (level > level.max() - 30) & (t * hop / sr >= t_full_s)
+    # the 3 strongest over the measured frames (median: a decaying or swept harmonic does not win on one burst)
+    hs = sorted(hs, key=lambda h: -np.median(P[np.abs(freqs - h * f0) < 0.3 * f0][:, use].sum(0)) if use.any() else 0)[:3]
     fps = sr / hop
     if use.sum() < int(0.6 * fps):
         return np.nan
-    tracks, strong, lev_depth = [], np.ones(int(use.sum()), bool), []
+    tracks, strong, levs = [], np.ones(int(use.sum()), bool), []
+    total = 10 * np.log10(P[:, use].sum(0))
     for h in hs:
         band = np.abs(freqs - h * f0) < 0.25 * f0
         Pb = P[band][:, use]
         lev = 10 * np.log10(Pb.sum(0))
-        lev_depth.append(2 * np.sqrt(2) * (lev - median_filter(lev, size=int(0.4 * fps), mode="nearest")).std())
-        strong &= lev > lev.max() - 20          # skip frames where a harmonic is weak (e.g. a closed wah)
+        rel = lev - total  # level relative to the whole sound: a tremolo (whole-sound pulsing) cancels
+        levs.append(rel - median_filter(rel, size=int(0.4 * fps), mode="nearest"))
+        # skip frames where a harmonic is weak (a closed wah). 2026-11-30: 30 dB (was 20), and 0.4 s needed (was
+        # 0.5): decaying sounds lost almost every frame (pilot vibrato pair: 26 of 176 frames left -> NaN)
+        strong &= lev > lev.max() - 30
         Pb = np.where(Pb >= Pb.max(0, keepdims=True) / 100, Pb, 0.0)  # bins within 20 dB of this frame's peak
         fc = (freqs[band][:, None] * Pb).sum(0) / Pb.sum(0)
         c = 1200 * np.log2(fc / np.median(fc))
         tracks.append(c - median_filter(c, size=int(0.4 * fps), mode="nearest"))
-    if strong.sum() < int(0.5 * fps):
+    if strong.sum() < int(0.4 * fps):
         return np.nan
     tr = np.array(tracks)[:, strong]
-    # coherence: a vibrato moves all harmonics together; beating copies / filter sweeps make each wander alone
-    cc = np.corrcoef(tr)
-    coherence = float(np.clip(np.nanmean(cc[np.triu_indices(len(tr), 1)]), 0, 1)) if len(tr) > 1 else 1.0
-    # a sweeping filter also shifts harmonic phases (= small frequency changes), but it makes their levels swing
-    # by 10+ dB; a vibrato barely changes them. Discount when the harmonics' levels pulse strongly.
-    filter_like = float(np.clip((12 - np.mean(lev_depth)) / 6, 0, 1))
-    return float(2 * np.sqrt(2) * tr.mean(0).std() * coherence * filter_like)
+    # The common (coherent) part: a vibrato moves all harmonics together; beating copies (unison) and filter
+    # sweeps make each wander on its own. With k tracks t_i = v + n_i (n_i independent), var(mean) = var(v) +
+    # var(n)/k and the residuals t_i - mean have var(n)(1 - 1/k), so var(v) = var(mean) - var(resid)/(k - 1).
+    # 2026-11-30: replaces a multiplier by the tracks' correlation, which a vibrato under unison (common in synth
+    # patches) drove to ~0 (synthetic +-55 cents with 7-voice unison: 1 cent instead of ~86).
+    k = len(tr)
+    m = tr.mean(0)
+    v_var = m.var() - ((tr - m) ** 2).mean() / (k - 1) if k > 1 else m.var()
+    # A sweeping resonant filter shifts the tracks together too, but it makes the harmonics' levels swing together
+    # (relative to the whole sound) by 10-35 dB; unison beating makes each swing on its own, so their common part
+    # stays at 6-8 dB (synthetic). 2026-11-30: discount on the common level pulsing (was the mean of each
+    # harmonic's own pulsing, which unison beating pushed past the cut-off).
+    lev_common = 2 * np.sqrt(2) * np.array(levs).mean(0).std()  # all frames: 'strong' would hide the closed-filter dips
+    filter_like = float(np.clip((11 - lev_common) / 3, 0, 1))
+    return float(2 * np.sqrt(2) * np.sqrt(max(v_var, 0.0)) * filter_like)
 
 
 # ---------------------------------------------------------------- per note
@@ -318,7 +378,7 @@ def note_features(stereo: np.ndarray, sr: int, start: float, off: float, end: fl
     f0, clarity = _pick_f0(P32, freqs32, note)
     out.update(_harmonic_features(P32, freqs32, f0, clarity))
     out["f0_oct"] = float(np.log2(f0 / f0n))
-    out["noisiness"] = _noisiness(mono, sr, note)
+    out["noisiness"] = _noisiness(mono, sr, f0)
 
     # --- envelope
     env = 10 ** (rms_db / 20)
@@ -368,15 +428,19 @@ def note_features(stereo: np.ndarray, sr: int, start: float, off: float, end: fl
     c_end = np.median(track[int(0.7 * len(track)):]) if len(track) > 3 else track.mean()
     excess = np.maximum(track - c_end - 0.05, 0) * loud[: last + 1]
     t = np.arange(len(track)) / fps
+    # 2026-11-30: no burst (onset_bright under its threshold) = not measured (NaN), not a floor value; the floor made
+    # a small onset change that crossed the gate read as a huge sweep_time jump (docs/feature_audit.md)
     out["sweep_time"] = (float(np.log2((t * excess).sum() / excess.sum() + 0.02))
-                         if out["onset_bright"] >= 0.2 and excess.sum() / fps > 0.01 else float(np.log2(0.02)))
+                         if out["onset_bright"] >= THRESHOLDS["onset_bright"] and excess.sum() / fps > 0.01
+                         else np.nan)
     after_attack = loud.copy()
     after_attack[: t90 + 1] = False
     out["movement"] = float(log_c[after_attack].std()) if after_attack.sum() > 3 else 0.0
     t_full = int(np.argmax(rms_db >= peak_db - 6))  # modulation measured once the note is near full level
     out["tremolo"] = _mod_depth(rms_db[(idx >= t_full) & (idx <= last)], fps)
     out["beating"] = _beating(mono, sr, f0, clarity, t_full)
-    out["vibrato"] = _vibrato(mono, sr, f0, clarity, t_full / fps)
+    f_per, periodicity = _period(mono, sr, note, t_full / fps)
+    out["vibrato"] = _vibrato(mono, sr, f_per, periodicity, t_full / fps)
 
     # --- stereo
     out["width"] = max(_db((side ** 2).mean()) - _db((mid ** 2).mean()), -40.0)
@@ -406,6 +470,8 @@ def delta(before: dict[str, float], after: dict[str, float]) -> dict[str, float]
     for k in FEATURES:
         v = after[k] - before[k]
         d[k] = float(v) if np.isfinite(v) else 0.0
+    if max(before["noisiness"], after["noisiness"]) < NOISE_FLOOR:  # NaN compares False: kept as is (0 above)
+        d["noisiness"] = 0.0
     if abs(after.get("f0_oct", 0) - before.get("f0_oct", 0)) > 0.1:  # analysed at different octaves
         for k in _HARM + ("beating",):
             d[k] = 0.0
