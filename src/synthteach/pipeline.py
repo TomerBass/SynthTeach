@@ -87,7 +87,8 @@ def sft_row(r: dict) -> dict:
                 style=r.get("style", ""), family=r["family"], source=r["source"])
 
 
-GUARD_VERSION = 2  # 1 = no echo without delay/reverb (2026-11-24); 2 = knobs.guard_artifacts (2026-11-29)
+GUARD_VERSION = 3  # 1 = no echo without delay/reverb (2026-11-24); 2 = knobs.guard_artifacts (2026-11-29);
+                   # 3 = + the unison rule for the new noisiness detector (2026-11-30)
 
 
 def guard_echo(rec: dict, out: Path) -> bool:
@@ -223,11 +224,24 @@ def recheck(out: Path) -> None:
           + (f"; {pending} still to re-check (LLM quota) — run --recheck-only again later" if pending else ""))
 
 
-def remeasure(out: Path, research: bool = True) -> None:
+RESEARCH_KEYS = ("research_before", "research_after", "ratings")
+
+
+def _shard_file(out: Path, shard: tuple[int, int]) -> Path:
+    return out / f"remeasure_shard{shard[0]}of{shard[1]}.jsonl"
+
+
+def remeasure(out: Path, research: bool = True, keep_research: bool = False,
+              shard: tuple[int, int] | None = None) -> None:
     """Re-render every record from its saved .fxp files and recompute all measurements (after a feature
     definition changed), keeping the requests; then re-check the requests against the new measurements
     (the LLM breakdowns come from the cache). Edits that became audible and have no request yet are marked
-    'llm_quota' so the next run writes one."""
+    'llm_quota' so the next run writes one.
+    keep_research: keep each record's published-model readings (Audio Commons / MoSQITo: ~10 s per render) and their
+    delta entries, re-measuring only our own features; valid when only features.py changed, as renders are repeatable.
+    shard=(i, k): only the patches with hash % k == i, written to remeasure_shard<i>of<k>.jsonl (resumable) instead of
+    examples.jsonl, so k processes can share one run; then remeasure_merge() writes them back and re-checks."""
+    import hashlib
     import time
     from .fxp import SurgePatch
     r = SurgeRenderer()
@@ -236,8 +250,16 @@ def remeasure(out: Path, research: bool = True) -> None:
     by_patch: dict[str, list[dict]] = {}
     for rec in records:
         by_patch.setdefault(rec["patch_id"], []).append(rec)
+    todo = sorted(by_patch)
+    sf = None
+    if shard:
+        todo = [p for p in todo if int(hashlib.sha1(p.encode()).hexdigest(), 16) % shard[1] == shard[0]]
+        sf = _shard_file(out, shard)
+        done = {json.loads(l)["patch_id"] for l in sf.open()} if sf.exists() else set()
+        todo = [p for p in todo if p not in done]
     t0 = time.time()
-    for n, (pid, recs) in enumerate(by_patch.items(), 1):
+    for n, pid in enumerate(todo, 1):
+        recs = by_patch[pid]
         canon = SurgePatch.load(out / "audio" / f"{pid}_before.fxp")
         st = parse_patch(canon, recs[0]["category"])
         before = r.render(canon)
@@ -253,12 +275,20 @@ def remeasure(out: Path, research: bool = True) -> None:
             heard = audible(d, thr)
             strong = strength(d, thr) >= MIN_STRENGTH
             audio_ok = strong and heard != ["loudness"]
+            # what the published models (and wet.py) measured is not ours to change: carry it over
+            extra_d = {k: v for k, v in (rec.get("delta") or {}).items() if k not in FEATURES} if keep_research else {}
+            extra_t = {k: v for k, v in (rec.get("thresholds") or {}).items() if k not in FEATURES} if keep_research else {}
+            kept_research = {k: rec[k] for k in RESEARCH_KEYS if k in rec} if keep_research else {}
             rec.update(features_before=f0, features_after=f1, delta=d, noise=noise, thresholds=dict(thr), audible=heard,
                        effect=describe(d, thr), effect_words=describe(d, thr, numbers=False, max_items=6),
-                       strength=strength(d, thr), remeasured=True)
-            for k in ("research_before", "research_after", "ratings"):
+                       strength=strength(d, thr), remeasured=True, artifact_guard=GUARD_VERSION)
+            for k in RESEARCH_KEYS:
                 rec.pop(k, None)
-            if audio_ok and research:
+            if keep_research:
+                rec.update(kept_research)
+                rec["delta"] = {**rec["delta"], **extra_d}
+                rec["thresholds"] = {**rec["thresholds"], **extra_t}
+            elif audio_ok and research:
                 from .research_features import (describe_research, research_delta, research_features,
                                                 research_thresholds)
                 if rf0 is None:
@@ -275,9 +305,36 @@ def remeasure(out: Path, research: bool = True) -> None:
                 rec.update(kept=False, drop_reason="llm_quota")
             else:
                 rec.update(kept=True, drop_reason="")
-        _save(out, records)
+        if sf:
+            with sf.open("a") as fh:
+                fh.write("".join(json.dumps(x) + "\n" for x in recs))
+        else:
+            _save(out, records)
         el = time.time() - t0
-        print(f"  {n}/{len(by_patch)} patches ({el / 60:.1f} min, ~{el / n * (len(by_patch) - n) / 60:.0f} min left)", flush=True)
+        print(f"  {n}/{len(todo)} patches ({el / 60:.1f} min, ~{el / n * (len(todo) - n) / 60:.0f} min left)", flush=True)
+    if not shard:
+        recheck(out)
+
+
+def remeasure_merge(out: Path) -> None:
+    """Write the shard files of a sharded remeasure back into examples.jsonl, check that every record was
+    re-measured, re-check the requests, and move the shard files to remeasure_done/."""
+    records = [json.loads(l) for l in (out / "examples.jsonl").open()]
+    files = sorted(out.glob("remeasure_shard*of*.jsonl"))
+    new = {}
+    for f in files:
+        for l in f.open():
+            x = json.loads(l)
+            new[x["id"]] = x
+    missing = [r["id"] for r in records if r["id"] not in new]
+    if missing:
+        raise SystemExit(f"{out}: {len(missing)} records not re-measured yet (e.g. {missing[:3]}); nothing written")
+    records = [new[r["id"]] for r in records]
+    _save(out, records)
+    (out / "remeasure_done").mkdir(exist_ok=True)
+    for f in files:
+        f.replace(out / "remeasure_done" / f.name)
+    print(f"{out}: merged {len(records)} re-measured records from {len(files)} shard file(s)", flush=True)
     recheck(out)
 
 
@@ -609,13 +666,21 @@ def main(argv: list[str] | None = None) -> None:
                     help="only label the records waiting for the LLM (runs of copied records, e.g. two_effect.py)")
     ap.add_argument("--remeasure-only", action="store_true",
                     help="re-render and re-measure every record on --out (after a feature change), then re-check")
+    ap.add_argument("--keep-research", action="store_true",
+                    help="with --remeasure-only: keep the published-model readings (only features.py changed)")
+    ap.add_argument("--shard", default="", help="with --remeasure-only: i/k, this process's share of the patches")
+    ap.add_argument("--remeasure-merge", action="store_true",
+                    help="write the shard files of a sharded --remeasure-only back to --out, then re-check")
     args = ap.parse_args(argv)
     if args.recheck_only:
         recheck(Path(args.out))
     elif args.refresh_text_only:
         refresh_patch_text(Path(args.out))
     elif args.remeasure_only:
-        remeasure(Path(args.out), research=args.research)
+        shard = tuple(int(x) for x in args.shard.split("/")) if args.shard else None
+        remeasure(Path(args.out), research=args.research, keep_research=args.keep_research, shard=shard)
+    elif args.remeasure_merge:
+        remeasure_merge(Path(args.out))
     else:
         run(args)
 

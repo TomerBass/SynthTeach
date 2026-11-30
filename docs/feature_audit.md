@@ -95,3 +95,18 @@ Together, noisiness and sweep_time are the main effect of about **21 % of single
 of requests may be written about a reading people don't hear. Fixing them changes the measurements of every run
 (full re-measure plus re-check), so it belongs in one pass before the final dataset, with the pilot pairs and the
 listening-calibration series (`listening_test.py`) as regression tests.
+
+## Fixes (2026-11-30)
+
+The three high-priority features were rebuilt; all runs re-measured the same day (commit c70c980; published-model
+readings kept, our features re-computed; old measurements in `data/runs_snapshot_2026-11-30/`).
+
+| Feature | Was | Now | Checks |
+|---|---|---|---|
+| sweep_time | floor value when onset_bright < 0.2 oct, so crossing the gate made huge jumps | not measured (NaN -> no change) unless the onset burst is above its threshold | pilot pairs: the two false jumps (+3.3, +11.1 x threshold) are gone |
+| noisiness | per-frame harmonic grid: blind to added noise (saw + white noise 20 dB down moved -22.4 -> -21.3 dB), read unison and vibrato as noise | noise floor (20th percentile) in the middle of the gaps between harmonics 1-5 vs the harmonics, Blackman-Harris long-term spectrum; the frequency-domain HNR idea of de Krom (1993, JSHR 36:254-266). Threshold 3 dB (first guess); ignored when both sounds are under -50 dB | synthetic: clean saw -100, + noise 40/30/20 dB down -57/-47/-36, unison 7 voices up to +-60 cents unchanged, vibrato +-55 cents -87, drive unchanged. Real Surge patches: wide unison still fills the gaps (sometimes > 20 dB, dry), so `knobs.guard_artifacts` zeroes a noisiness change in the direction of a unison voices / detune change (rule 4); pitch-mod and drive rules kept |
+| vibrato | NaN whenever the long-term spectrum's pitch clarity was < 0.5, which vibrato itself causes (pilot pair NaN before and after); a correlation multiplier zeroed vibrato under unison | gated on time-domain periodicity (autocorrelation, as in Boersma 1993 / Praat); the coherent part of the 3 harmonic tracks by variance subtraction; sweep discount on the level pulsing the harmonics share | synthetic: 10 / 30 / 110 cents p-p read 7.5 / 22.5 / 86; +-55 cents under 7-voice unison 80 (was 1); unison alone 0; resonant sweeps Q 4-12 at 1-6 Hz <= 6 (threshold 8). Pilot vibrato pair: +3.9 x threshold (was 0) |
+
+Still open: the thresholds of the two rebuilt features are guesses until checked by ear (hearing page
+`share/feature_check_2026-11-30.html`); echo still needs a real repeat detector; bands measure balance, not added
+energy.
