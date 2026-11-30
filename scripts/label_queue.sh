@@ -11,7 +11,11 @@
 cd "$(dirname "$0")/.." || exit 1
 export PYTHONWARNINGS=ignore PYTHONPATH=src
 PY=".venv/bin/python -u -m synthteach.pipeline"
+# 2026-11-30 (Tomer): two-effect runs first (requests that need two different controls; synthteach.two_effect copies
+# existing edits into them, so they only label: --label-only).
 QUEUE=(  # name | the run's original arguments (resuming needs the same patch selection)
+  "val_two|--label-only --seed 5"
+  "train_two|--label-only --seed 5"
   "val_v3|--n-patches 159 --edits-per-patch 3 --mix v3 --seed 2 --split val --audio sample"
   "val_types|--n-patches 50 --edits-per-patch 2 --mix types --seed 3 --split val --audio sample"
   "train_types|--n-patches 150 --edits-per-patch 2 --mix types --seed 3 --split train --audio sample"
