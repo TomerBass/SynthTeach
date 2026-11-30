@@ -115,6 +115,22 @@ def guard_echo(rec: dict, out: Path) -> bool:
     return True
 
 
+def two_effect_covered(rec: dict, rows) -> bool:
+    """Two-effect records (two_effect.py): the request must ask for both families' results. A satisfied main part
+    counts for a family only when that family alone moved its feature the asked way (>= 1 x threshold), so one
+    shared effect ("brighter", moved by both) covers neither. Other records: always True."""
+    if not rec.get("two_effects"):
+        return True
+    covered = set()
+    for p, status, _ in rows:
+        if p.weight != "main" or status != "yes":
+            continue
+        owners = [g for g, c in rec["two_contrib"].items() if p.direction * c.get(p.feature, 0.0) >= 1]
+        if len(owners) == 1:
+            covered.add(owners[0])
+    return {e["family"] for e in rec["two_effects"]} <= covered
+
+
 def label(rec: dict, writer, seed: int) -> None:
     """LLM part for one audibly-kept record: write REQUEST/EXPLANATION, then check the request against the
     measurements (request -> measurable changes -> compare with this edit's feature changes).
@@ -126,7 +142,7 @@ def label(rec: dict, writer, seed: int) -> None:
     hints = L.lexicon_order(hrng) if hint_arm else []
     prompt = L.build_prompt(rec["patch_text"], rec["edit_human"], rec["effect_words"], style,
                             ratings=rec.get("ratings", "not measured"), examples_seed=f"{seed}-{rec['id']}-examples",
-                            hints=hints)
+                            hints=hints, ask=L.two_effect_rule(rec["two_effects"]) if rec.get("two_effects") else "")
     rec.update(style=style, prompt=prompt, request="", explanation="", llm="", kept=True, drop_reason="",
                hint_arm=hint_arm, hint_design="lexicon" if L.HINT_SHARE > 0 else "off", hints=hints)
     if writer is None:
@@ -143,6 +159,8 @@ def label(rec: dict, writer, seed: int) -> None:
                check_parts=[dict(id=pt.id, weight=pt.weight, status=st, ratio=round(x, 2)) for pt, st, x in rows])
     if verdict != "match":
         rec.update(kept=False, drop_reason="request_mismatch" if verdict == "no" else "request_partly")
+    elif not two_effect_covered(rec, rows):
+        rec.update(kept=False, drop_reason="two_effect_one_asked")
     elif rec["banned_used"]:
         rec.update(kept=False, drop_reason="banned_words")
 
@@ -174,9 +192,11 @@ def recheck(out: Path) -> None:
         verdict, rows, _ = check(b, rec["delta"], thr)
         rec.update(check=verdict, check_model=writer.name, uncovered=b.uncovered, unchecked=bool(b.uncovered),
                    check_parts=[dict(id=pt.id, weight=pt.weight, status=st, ratio=round(x, 2)) for pt, st, x in rows])
-        ok = verdict == "match" and not rec.get("banned_used")
-        rec.update(kept=ok, drop_reason="" if ok else ("banned_words" if verdict == "match" else
-                                                       "request_mismatch" if verdict == "no" else "request_partly"))
+        both = two_effect_covered(rec, rows)
+        ok = verdict == "match" and both and not rec.get("banned_used")
+        rec.update(kept=ok, drop_reason="" if ok else ("request_mismatch" if verdict == "no" else
+                                                       "request_partly" if verdict != "match" else
+                                                       "two_effect_one_asked" if not both else "banned_words"))
     _save(out, records)
     write_summary(out, records, writer)
     write_listening_page(out, [x for x in records if x.get("audio", True)])
@@ -286,7 +306,7 @@ def run(args: argparse.Namespace) -> None:
     block_stats = load_block_stats()  # multi-block transplants (cochange.block_stats)
     print(f"PCA moves: {len(moves) or 'none (run synthteach.cochange first)'}")
 
-    entries = ([e for e in list_patches() if e.rel in set(args.patches)] if args.patches
+    entries = ([] if args.label_only else [e for e in list_patches() if e.rel in set(args.patches)] if args.patches
                else select_patches(args.n_patches, args.categories, args.split, rng))
     ex_file = out / "examples.jsonl"
     records = [json.loads(l) for l in ex_file.open()] if (args.resume and ex_file.exists()) else []
@@ -294,11 +314,16 @@ def run(args: argparse.Namespace) -> None:
     # A run keeps one edit mix, so resuming never mixes data made two ways.
     mix_file = out / "edit_mix.txt"
     stored = mix_file.read_text().strip() if (records and mix_file.exists()) else ("v1" if records else None)
+    if args.label_only:  # a run of copied records (two_effect.py): label what waits, make no new edits
+        stored = args.mix = None
     if stored and args.mix and args.mix != stored:
         raise SystemExit(f"{out} was made with --mix {stored}; use a new --out for --mix {args.mix}")
     mix = stored or args.mix or "v3"
-    mix_file.write_text(mix + "\n")
-    print(f"edit mix: {mix} {MIXES[mix]} (rest: random single knobs)")
+    if args.label_only:
+        print("label only: no new edits")
+    else:
+        mix_file.write_text(mix + "\n")
+        print(f"edit mix: {mix} {MIXES[mix]} (rest: random single knobs)")
     llm_out = False  # set once all LLM providers hit their daily quota
 
     def do_label(rec: dict) -> None:
@@ -561,6 +586,8 @@ def main(argv: list[str] | None = None) -> None:
                     help="skip the published perceptual models (Audio Commons, MOSQITO): ~12 s per render")
     ap.add_argument("--recheck-only", action="store_true", help="only re-run the request check on --out")
     ap.add_argument("--refresh-text-only", action="store_true", help="only re-write the patch text on --out")
+    ap.add_argument("--label-only", action="store_true",
+                    help="only label the records waiting for the LLM (runs of copied records, e.g. two_effect.py)")
     ap.add_argument("--remeasure-only", action="store_true",
                     help="re-render and re-measure every record on --out (after a feature change), then re-check")
     args = ap.parse_args(argv)

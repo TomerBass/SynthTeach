@@ -98,8 +98,7 @@ Perceptual ratings (published models fitted to listening tests): {ratings}.{hint
 
 Write:
 1. REQUEST: one sentence the user might say while hearing the ORIGINAL sound, asking for this result.
-   - It must ask for the first (biggest) effect above, in the right direction. Do not ask for anything that did not change.
-   - Style: {style} - the request {style_desc}.
+{ask}   - Style: {style} - the request {style_desc}.
    - Sound like a real musician talking. Do not use these words in the request: {banned}.
 2. EXPLANATION: two or three short sentences to the user, like a friendly synth teacher.
    - Say what was changed, naming every changed control as written above with its value before -> after,
@@ -181,11 +180,24 @@ def hint_line(words: list[str]) -> str:
             "the style, otherwise use your own words): " + ", ".join(words) + ".")
 
 
+ASK_ONE = ("   - It must ask for the first (biggest) effect above, in the right direction. Do not ask for anything that "
+           "did not change.\n")
+
+
+def two_effect_rule(effects: list[dict]) -> str:
+    """The REQUEST rule for a two-effect record (two_effect.py): ask for both effects, each made by its own control."""
+    a, b = (e["words"] for e in effects[:2])
+    return (f"   - It must ask for BOTH of these results, each in the right direction: ({a}) AND ({b}). Two different "
+            "controls made them, so a request for only one of them is wrong. Say them in your own words, joined "
+            "naturally in one sentence. Do not ask for anything that did not change.\n")
+
+
 def build_prompt(patch_text: str, change_text: str, effect: str, style: str, ratings: str = "not measured",
-                 examples_seed: str = "", hints: list[str] = ()) -> str:
+                 examples_seed: str = "", hints: list[str] = (), ask: str = "") -> str:
+    """ask: the REQUEST rule line; default = ask for the biggest effect (two_effect_rule for two-effect records)."""
     return PROMPT.format(patch=patch_text, change=change_text, effect=effect, style=style, ratings=ratings,
                          hints=hint_line(list(hints)), style_desc=style_desc(style, examples_seed),
-                         banned=", ".join(BANNED))
+                         banned=", ".join(BANNED), ask=ask or ASK_ONE)
 
 
 def build_judge_prompt(request: str, effect: str) -> str:
