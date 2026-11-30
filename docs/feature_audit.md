@@ -128,3 +128,30 @@ check, not a calibration. A side finding: a brighter sound can be heard as "grit
 This matters for how the checker reads "gritty" requests, not for the feature.
 
 Still open: echo still needs a real repeat detector; bands measure balance, not added energy.
+
+## Outside check: NSynth labels (2026-11-30)
+
+`src/synthteach/nsynth_check.py` measures our features on the 4,096 notes of the NSynth test split (Engel et al.
+2017; 10 quality labels, set by people plus rules; Tomer listened to ~40 labelled notes and found all of them fit;
+a missing label only means "not marked"). Per label: AUC of each feature, labelled vs unlabelled notes, computed
+within instrument family and octave (0.5 = no separation, 1 = perfect). Full table: `data/nsynth_check/report.md`.
+
+| Label | Our feature | AUC (all / synth) | Reading |
+|---|---|---|---|
+| bright vs dark | brightness | 0.98 / 0.98 | works |
+| bright | brightness | 0.91 / 0.94 | works |
+| dark | brightness down | 0.71 / 0.68 | fair; upper-mid level separates better (0.83) |
+| long release | release, tail | 0.96 / 0.97 | works |
+| fast decay | sustain down | 0.96 / 0.97 | works; our `decay` alone is weak (0.66) |
+| reverb | tail | 0.61 / 0.88 | works on synth notes; weak on acoustic recordings |
+| percussive | onset_bright | 0.40 / 0.38 | **fails**: best separators are low sustain / short release (0.85) |
+| distortion | noisiness | 0.46 / 0.53 | **fails**: best separators are more upper harmonics (presence, tilt, harmslope 0.75) |
+| nonlinear env | tremolo | 0.39 / 0.26 | fails (label is vague: any non-plain envelope) |
+
+What it means for us:
+- Brightness, release / tail and sustain hold up against outside labels; these carry many of our requests.
+- "Plucky / percussive" in NSynth's sense is a short, non-sustaining note, which our sustain and release catch;
+  `onset_bright` measures something else (a bright burst over a held note) and should not be read as "percussive".
+- "Distorted / gritty" is mostly *more upper harmonics*, not noise between the harmonics. Our new noisiness is right
+  for hiss, but grit and distortion requests should map to harmonic richness / brightness. This matches the hearing
+  check, where a brighter sound was heard as grittier. Open item: the checker's mapping for grit / distortion words.
