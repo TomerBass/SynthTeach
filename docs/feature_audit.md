@@ -107,6 +107,24 @@ readings kept, our features re-computed; old measurements in `data/runs_snapshot
 | noisiness | per-frame harmonic grid: blind to added noise (saw + white noise 20 dB down moved -22.4 -> -21.3 dB), read unison and vibrato as noise | noise floor (20th percentile) in the middle of the gaps between harmonics 1-5 vs the harmonics, Blackman-Harris long-term spectrum; the frequency-domain HNR idea of de Krom (1993, JSHR 36:254-266). Threshold 3 dB (first guess); ignored when both sounds are under -50 dB | synthetic: clean saw -100, + noise 40/30/20 dB down -57/-47/-36, unison 7 voices up to +-60 cents unchanged, vibrato +-55 cents -87, drive unchanged. Real Surge patches: wide unison still fills the gaps (sometimes > 20 dB, dry), so `knobs.guard_artifacts` zeroes a noisiness change in the direction of a unison voices / detune change (rule 4); pitch-mod and drive rules kept |
 | vibrato | NaN whenever the long-term spectrum's pitch clarity was < 0.5, which vibrato itself causes (pilot pair NaN before and after); a correlation multiplier zeroed vibrato under unison | gated on time-domain periodicity (autocorrelation, as in Boersma 1993 / Praat); the coherent part of the 3 harmonic tracks by variance subtraction; sweep discount on the level pulsing the harmonics share | synthetic: 10 / 30 / 110 cents p-p read 7.5 / 22.5 / 86; +-55 cents under 7-voice unison 80 (was 1); unison alone 0; resonant sweeps Q 4-12 at 1-6 Hz <= 6 (threshold 8). Pilot vibrato pair: +3.9 x threshold (was 0) |
 
-Still open: the thresholds of the two rebuilt features are guesses until checked by ear (hearing page
-`share/feature_check_2026-11-30.html`); echo still needs a real repeat detector; bands measure balance, not added
-energy.
+**Hearing check (2026-11-30, Tomer, 16 level-matched A/B pairs, one listener; results in
+`data/listening/feature_check_2026-11-30.json`).** Question per pair: which is noisier / grittier, or whose pitch
+wobbles more. Ratios below are change / base threshold, as measured when the page was built.
+
+| Feature | Above threshold (>= 1.5x) | Near or below (< 1.5x) |
+|---|---|---|
+| vibrato (8 cents) | 4 / 4 heard, all in the measured direction (1.9x to 8.4x) | 3 / 3 "same" (0.55x to 0.99x) |
+| noisiness (3 dB) | 4 / 5 heard in the measured direction (2.4x to 13.5x); the miss (Koto, 1.7x) is render randomness | 4 / 4 heard *something* (0.35x to 0.97x), each with a bigger change elsewhere (brightness up to 3.7x) |
+
+Repeat renders explain the noise miss: some patches are random in Surge, and their noisiness moves between
+renders of the *same* patch (Koto +-3.5 dB, Melodic Line 2 16 dB). The pipeline already handles this with
+per-patch thresholds (3 x the change over 3 repeat renders). With those thresholds, the noisiness readings of the
+mismatched pairs drop to 0.0x to 0.5x of their threshold, so they are not counted. The new noisiness is
+steadier than the old one: its per-patch threshold is over 2x the base in 14 % of patches, against 34 % for the old
+noisiness. Vibrato is a bit less steady than before (9 % against 1 %), because it no longer zeroes random pitch drift.
+
+Decision: keep both thresholds (3 dB, 8 cents). One listener and a few pairs per feature, so this is a sanity
+check, not a calibration. A side finding: a brighter sound can be heard as "grittier" (Mollusk, brightness 3.7x).
+This matters for how the checker reads "gritty" requests, not for the feature.
+
+Still open: echo still needs a real repeat detector; bands measure balance, not added energy.
