@@ -245,7 +245,9 @@ def _notebook(data_b64: str, n_train: int, n_val: int, sizes: list[int]) -> dict
 def export(out: Path) -> None:
     from transformers import AutoTokenizer
     train, val, clash, n_old = split()
-    sizes = ([n_old] if 0 < n_old < len(train) else []) + [0]  # 0 = all; test 3 drops n=120 (scaling seen in test 2)
+    # 0 = all. From test 4 (2026-12-01) only the full train set: the gaps between tests are too small for a
+    # learning curve to say much; it is measured once, later, when the data has grown.
+    sizes = [0]
     scorer = Scorer()
     rows = lambda recs: [dict(key=_key(r), input=make_io(r, scorer, "raw")[0], raw=make_io(r, scorer, "raw")[1],
                               units=make_io(r, scorer, "units")[1]) for r in recs]
