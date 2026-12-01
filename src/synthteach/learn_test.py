@@ -45,18 +45,22 @@ from .text import edit_to_text, patch_to_text
 
 OUT = Path("data/learn_test")
 # *_types (2026-11-26): oscillator / filter type switches (edits.TYPE_KINDS)
-TRAIN_RUNS = ["train_v1", "pilot_v3", "pilot_v4", "train_v2", "train_drive", "train_v3", "train_types"]
-VAL_RUNS = ["val_v1", "val_v2", "val_v3", "val_types"]
+# *_two (2026-11-30): two-effect requests (two_effect.py), from test 4; val_two is reported as its own column
+TRAIN_RUNS = ["train_v1", "pilot_v3", "pilot_v4", "train_v2", "train_drive", "train_v3", "train_types", "train_two"]
+VAL_RUNS = ["val_v1", "val_v2", "val_v3", "val_types", "val_two"]
 # Test 2 (2026-11-26): do the new train labels help? (train_v3 = v3 mix, mostly transplant edits like val; test 1 had
 # 61% multi-knob train edits but only 11 transplants vs 43/90 in val, and still output 1 knob almost always.) The train order puts the examples
 # of test 1 (2026-11-24) first, so n = len(old) is ~test 1's train set and n = all adds the new labels on top.
 # Test 3 (2026-11-30): test 2's train examples first instead (n = len(old) = test 2's 948 minus later check drops,
 # the run that compares with 2b, so the change is the dead-knob cleanup), then the labels added since (n = all).
 # Tests 2 / 2b / 2c used the test-1 split here (2026-11-24/split.json).
-PREV_SPLIT = OUT / "2026-11-28" / "split.json"
+# Test 4 (2026-12-03): test 3's split; its val items are reported apart from the new ones (old_val / new_val).
+PREV_SPLIT = OUT / "2026-11-30" / "split.json"
 # 2026-11-30: val labelling continues (val_v2), so the learning tests keep PREV_SPLIT's val examples; new val
 # labels would otherwise change the val set between tests and break the comparisons.
-FREEZE_VAL = True
+# Test 4: new features + looser checker + two-effect data = a new reference, so val = every val example that
+# passes its check now (the old items still appear as the old_val slice). Freeze to test 4's split afterwards.
+FREEZE_VAL = False
 FORMATS = ["units"]  # test 1: units had lower val loss than raw at every size, same pass rate
 # Test 2b (2026-11-28): target lines start with the main change (evaluate.main_change, the knob behind what the
 # request asks for), the other knobs follow in stored order. Test 2 used the stored (block) order, where only 36% of
@@ -309,9 +313,15 @@ def score(pred_path: Path, out: Path) -> None:
         (out / f"rows_{safe}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
 
     record("gold", [scorer.score(r, gold(r)) for r in val], {})
+    # keyword with its state rules (skip inactive knobs / knobs at their limit) and without them (2026-11-30);
+    # the "state slice" = val items where the rules change keyword's edit, i.e. where the patch state matters
+    state_items = {}
     for n in sorted({x["n"] for x in preds["runs"].values()}):
-        kw = Keyword(train[:n], ranges)
-        record(f"keyword n={n}", [scorer.score(r, kw.predict(r, scorer.patch(r)[1])) for r in val], {"n": n})
+        p_state = [Keyword(train[:n], ranges).predict(r, scorer.patch(r)[1]) for r in val]
+        p_free = [Keyword(train[:n], ranges, use_state=False).predict(r, scorer.patch(r)[1]) for r in val]
+        record(f"keyword n={n}", [scorer.score(r, p) for r, p in zip(val, p_state)], {"n": n})
+        record(f"keyword no-state n={n}", [scorer.score(r, p) for r, p in zip(val, p_free)], {"n": n})
+        state_items[n] = [a != b for a, b in zip(p_state, p_free)]
     for name, run in preds["runs"].items():
         parse = parse_edit_text if run["format"] == "raw" else parse_units
         rows = []
@@ -323,17 +333,36 @@ def score(pred_path: Path, out: Path) -> None:
         kw_rows = rows_of[f"keyword n={run['n']}"]
         record(name, rows, {k: run[k] for k in ("format", "n", "val_loss", "train_seconds")} |
                {"vs_keyword_ci": _ci(rows, kw_rows)})
+    # slices: state (keyword's state rules change its edit) vs the rest; val items already in PREV_SPLIT vs new ones
+    prev_val = set(json.loads(PREV_SPLIT.read_text()).get("val", [])) if PREV_SPLIT.exists() else set()
+    old = [_key(r) in prev_val for r in val]
+    first_n = next(iter(state_items))
+    for name, rows in rows_of.items():
+        st = state_items.get(results[name].get("n"), state_items[first_n])
+        pick = lambda xs, mask, keep: [x for x, m in zip(xs, mask) if m == keep]
+        pct = lambda xs: [round(100 * sum(bool(x["request"]) for x in xs) / len(xs)) if xs else None, len(xs)]
+        sl = dict(state=pct(pick(rows, st, True)), no_state=pct(pick(rows, st, False)),
+                  old_val=pct(pick(rows, old, True)), new_val=pct(pick(rows, old, False)))
+        kw = rows_of.get(f"keyword n={results[name].get('n')}")
+        if name.startswith("lora") and kw:
+            sl["state_vs_keyword_ci"] = _ci(pick(rows, st, True), pick(kw, st, True))
+        results[name]["slices"] = sl
     (out / "results.json").write_text(json.dumps(results, indent=1))
     print(f"\nval {len(val)} examples; request = rendered edit does what was asked (95% interval)")
-    print(f"  {'method':20} {'request':>8} {'interval':>13} " + " ".join(f"{m:>7}" for m in METRICS if m != "request")
+    print(f"  {'method':26} {'request':>8} {'interval':>13} " + " ".join(f"{m:>7}" for m in METRICS if m != "request")
           + "  side " + " ".join(f"{run:>7}" for run in VAL_RUNS)
           + "  1-knob  multi  out>1  vs keyword  val loss")
     for name, s in results.items():
-        print(f"  {name:20} {s['request']:8.0f} {str(s['ci']):>13} "
+        print(f"  {name:26} {s['request']:8.0f} {str(s['ci']):>13} "
               + " ".join(f"{s[m]:7.0f}" for m in METRICS if m != "request")
               + f"  {s['side']:4.1f} " + " ".join(f"{s['by_run'].get(run, '-'):>7}" for run in VAL_RUNS)
               + f"  {str(s['single']):>6} {str(s['multi']):>6} {s['out_multi']:6}"
               + (f"  {str(s['vs_keyword_ci']):>10}  {s['val_loss']:.3f}" if "vs_keyword_ci" in s else ""))
+    print(f"\nslices (request %, items): state = keyword's state rules change its edit; old_val = in {PREV_SPLIT.parent.name}")
+    for name, s in results.items():
+        sl = s["slices"]
+        print(f"  {name:28} state {str(sl['state']):>11}  rest {str(sl['no_state']):>11}  old_val {str(sl['old_val']):>11}  "
+              f"new_val {str(sl['new_val']):>11}" + (f"  state vs keyword {sl['state_vs_keyword_ci']}" if "state_vs_keyword_ci" in sl else ""))
     print(f"renders: {scorer.renders} new")
 
 

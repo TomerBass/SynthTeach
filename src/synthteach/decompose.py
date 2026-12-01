@@ -163,8 +163,22 @@ class Breakdown:
         return p + (f"  | uncovered: {self.uncovered}" if self.uncovered else "")
 
 
+# 2026-12-01 (NSynth check, docs/feature_audit.md): "distortion" is more upper harmonics (richness), not noise
+# between the harmonics, which our noisiness feature measures. The note is added only to phrases that use these
+# words, so every other phrase keeps its exact prompt (and its cached LLM answer).
+_GRIT = re.compile(r"\b(grit|crunch|distort|saturat|overdriv|fuzz|dirt|grain|hiss|breath|crackl)\w*", re.I)
+GRIT_NOTE = """
+Texture words: "distorted", "crunchy", "saturated", "overdriven", "fuzzy" mean more_harmonics (added upper
+harmonics), not noisier. "hiss", "breathy", "crackle" mean noisier. "gritty", "dirty", "grainy" can mean either:
+list both, the one the rest of the phrase points to as main and the other as likely (more_harmonics main if nothing
+decides). Opposite requests ("clean up the distortion", "less hiss") work the same way."""
+
+
 def build_prompt(phrase: str) -> str:
-    return PROMPT.format(changes="\n".join(f"{k}: {m}" for k, (_, _, m) in CHANGES.items()), phrase=phrase)
+    changes = "\n".join(f"{k}: {m}" for k, (_, _, m) in CHANGES.items())
+    if _GRIT.search(phrase):
+        changes += "\n" + GRIT_NOTE
+    return PROMPT.format(changes=changes, phrase=phrase)
 
 
 def parse(phrase: str, text: str) -> Breakdown:
