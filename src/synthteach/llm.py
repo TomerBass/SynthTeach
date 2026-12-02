@@ -91,7 +91,7 @@ A user is playing this Surge XT patch:
 {patch}
 
 Then this change was made:
-{change}
+{change}{recipe}
 
 How the sound changed (measured, biggest effect first): {effect}.
 Perceptual ratings (published models fitted to listening tests): {ratings}.{hints}
@@ -192,12 +192,41 @@ def two_effect_rule(effects: list[dict]) -> str:
             "naturally in one sentence. Do not ask for anything that did not change.\n")
 
 
+def recipe_line(goal: str, expect_text: str, foundation: list[str]) -> str:
+    """For recipe edits (recipes.py): what the step is for, in the tutorial's terms, and what was added first."""
+    added = (" The patch lacked what this step needs, so the change first added: " + "; ".join(foundation) + "."
+             if foundation else "")
+    return (f"\n\nThis change is a sound-design step from a synth tutorial: {goal}. "
+            f"What it should do to the sound: {expect_text}.{added}")
+
+
+RECIPE_STYLES = ("direct", "indirect", "complaint")  # no imagery (no checker keeps it on the recipe's meaning), no
+# comparison (it would compare to an unrelated genre from EXAMPLES); half the requests name the recipe's own style
+
+
+def recipe_request(rng: random.Random, style_name: str, expect_text: str) -> tuple[str, str, str]:
+    """(request style, its description, REQUEST rule) for a recipe edit (recipes.py)."""
+    if style_name and rng.random() < 0.5:
+        desc = (f'names the sound or style the user wants, the way musicians do (e.g. "make it more {style_name}" or '
+                f'"can it sound like a {style_name}?")')
+        ask = (f"   - It must ask for this result by naming that sound or style ({style_name}); it may add a few words "
+               f"on what should change ({expect_text}). Do not ask for anything that did not change.\n")
+        return "named", desc, ask
+    style = rng.choices(RECIPE_STYLES, [STYLES[x][0] for x in RECIPE_STYLES])[0]
+    ask = (f"   - It must ask for this result ({expect_text}) in your own words, in the right direction. Do not ask "
+           "for anything that did not change.\n")
+    return style, STYLES[style][1], ask
+
+
 def build_prompt(patch_text: str, change_text: str, effect: str, style: str, ratings: str = "not measured",
-                 examples_seed: str = "", hints: list[str] = (), ask: str = "") -> str:
-    """ask: the REQUEST rule line; default = ask for the biggest effect (two_effect_rule for two-effect records)."""
+                 examples_seed: str = "", hints: list[str] = (), ask: str = "", recipe: str = "",
+                 style_text: str = "") -> str:
+    """ask: the REQUEST rule line; default = ask for the biggest effect (two_effect_rule for two-effect records).
+    recipe, style_text: recipe_line() and recipe_request()'s description for recipe edits (empty: the prompt is
+    exactly as before recipes existed)."""
     return PROMPT.format(patch=patch_text, change=change_text, effect=effect, style=style, ratings=ratings,
-                         hints=hint_line(list(hints)), style_desc=style_desc(style, examples_seed),
-                         banned=", ".join(BANNED), ask=ask or ASK_ONE)
+                         hints=hint_line(list(hints)), style_desc=style_text or style_desc(style, examples_seed),
+                         banned=", ".join(BANNED), ask=ask or ASK_ONE, recipe=recipe)
 
 
 def build_judge_prompt(request: str, effect: str) -> str:

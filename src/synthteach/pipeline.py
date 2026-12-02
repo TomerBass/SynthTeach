@@ -18,6 +18,10 @@ Resuming: patches already in examples.jsonl are skipped; their records still wai
 (drop_reason "llm_quota") are labelled first. LLM answers are cached, so re-running costs no quota.
 Edit mix (--mix, see edits.MIXES): stored in edit_mix.txt; a resumed run keeps its mix (runs from before
 mixes existed are "v1").
+--mix recipe (2026-12-02, recipes.py): tutorial steps as edits, nothing else (no random fill, no enlarging). The
+request is written from the step's own words (its goal, or its style name); kept = clearly audible, for reverb /
+delay / unison steps the expected feature moved, and the request does not ask for the opposite of what an asked
+feature did (no full feature match needed: style words have no feature). Train / val only.
 """
 from __future__ import annotations
 
@@ -33,11 +37,13 @@ from pathlib import Path
 import soundfile as sf
 
 from . import llm as L
+from . import recipes as R
 from .catalog import PatchEntry, list_patches
 from .patch_table import canonical_patch, load_state
 from .cochange import MOVES_FILE, RANGES_FILE, load_block_stats, load_moves, load_ranges
 from .edits import MIXES, make_edits
 from .features import FEATURES, MIN_STRENGTH, audible, delta, describe, features, noise_thresholds, strength
+from .recipes import expected_moved
 from .knobs import KNOBS, PatchState, guard_artifacts, parse_patch
 from .render import SurgeRenderer
 from .text import edit_to_human, edit_to_text, patch_to_text
@@ -157,9 +163,16 @@ def label(rec: dict, writer, seed: int, out: Path | None = None) -> None:
     hrng = random.Random(f"{seed}-{rec['id']}-hints")  # timbre lexicon on half the records (A/B, see llm.py)
     hint_arm = hrng.random() < L.HINT_SHARE
     hints = L.lexicon_order(hrng) if hint_arm else []
+    ask = L.two_effect_rule(rec["two_effects"]) if rec.get("two_effects") else ""
+    recipe = style_text = ""
+    if rec.get("source") == "recipe":  # the step's own words; half the requests name its style (when it has one)
+        style, style_text, ask = L.recipe_request(random.Random(f"{seed}-{rec['id']}-recipe"), rec["recipe_style"],
+                                                  rec["recipe_expect_text"])
+        recipe = L.recipe_line(rec["recipe_goal"], rec["recipe_expect_text"], rec.get("foundation", []))
+        hint_arm, hints = False, []
     prompt = L.build_prompt(rec["patch_text"], rec["edit_human"], rec["effect_words"], style,
                             ratings=rec.get("ratings", "not measured"), examples_seed=f"{seed}-{rec['id']}-examples",
-                            hints=hints, ask=L.two_effect_rule(rec["two_effects"]) if rec.get("two_effects") else "")
+                            hints=hints, ask=ask, recipe=recipe, style_text=style_text)
     rec.update(style=style, prompt=prompt, request="", explanation="", llm="", kept=True, drop_reason="",
                hint_arm=hint_arm, hint_design="lexicon" if L.HINT_SHARE > 0 else "off", hints=hints)
     if writer is None:
@@ -176,12 +189,27 @@ def label(rec: dict, writer, seed: int, out: Path | None = None) -> None:
     verdict, rows, _ = check(b, rec["delta"], rec["thresholds"], rule=DATA_RULE)
     rec.update(check=verdict, check_model=writer.name, uncovered=b.uncovered, unchecked=bool(b.uncovered),
                check_parts=[dict(id=pt.id, weight=pt.weight, status=st, ratio=round(x, 2)) for pt, st, x in rows])
+    if rec.get("source") == "recipe":  # labelled by the recipe's words, see recipe_verdict
+        ok, why = recipe_verdict(rec, rows)
+        rec.update(kept=ok, drop_reason=why, unchecked=verdict != "match")
+        return
     if verdict != "match":
         rec.update(kept=False, drop_reason="request_mismatch" if verdict == "no" else "request_partly")
     elif not two_effect_covered(rec, rows):
         rec.update(kept=False, drop_reason="two_effect_one_asked")
     elif rec["banned_used"]:
         rec.update(kept=False, drop_reason="banned_words")
+
+
+def recipe_verdict(rec: dict, rows) -> tuple[bool, str]:
+    """Recipe requests are labelled by the recipe's words, which our features can't check ("more 80s"); they are
+    dropped only when a main ask moved audibly the OTHER way (the writer turned the step around) or uses banned
+    words."""
+    if any(p.weight == "main" and status == "opposite" for p, status, _ in rows):
+        return False, "request_opposite"
+    if rec.get("banned_used"):
+        return False, "banned_words"
+    return True, ""
 
 
 def recheck(out: Path) -> None:
@@ -212,6 +240,10 @@ def recheck(out: Path) -> None:
         verdict, rows, _ = check(b, rec["delta"], rec["thresholds"], rule=DATA_RULE)
         rec.update(check=verdict, check_model=writer.name, uncovered=b.uncovered, unchecked=bool(b.uncovered),
                    check_parts=[dict(id=pt.id, weight=pt.weight, status=st, ratio=round(x, 2)) for pt, st, x in rows])
+        if rec.get("source") == "recipe":
+            ok, why = recipe_verdict(rec, rows)
+            rec.update(kept=ok, drop_reason=why, unchecked=verdict != "match")
+            continue
         both = two_effect_covered(rec, rows)
         ok = verdict == "match" and both and not rec.get("banned_used")
         rec.update(kept=ok, drop_reason="" if ok else ("request_mismatch" if verdict == "no" else
@@ -274,7 +306,8 @@ def remeasure(out: Path, research: bool = True, keep_research: bool = False,
             d = guard_artifacts(delta(f0, f1), st, rec["changes"])
             heard = audible(d, thr)
             strong = strength(d, thr) >= MIN_STRENGTH
-            audio_ok = strong and heard != ["loudness"]
+            gate_ok = not rec.get("recipe_gate") or expected_moved({"expect": rec.get("recipe_expect")}, d, thr)
+            audio_ok = strong and heard != ["loudness"] and gate_ok
             # what the published models (and wet.py) measured is not ours to change: carry it over
             extra_d = {k: v for k, v in (rec.get("delta") or {}).items() if k not in FEATURES} if keep_research else {}
             extra_t = {k: v for k, v in (rec.get("thresholds") or {}).items() if k not in FEATURES} if keep_research else {}
@@ -300,7 +333,7 @@ def remeasure(out: Path, research: bool = True, keep_research: bool = False,
                            delta={**rec["delta"], **rd}, thresholds={**rec["thresholds"], **rthr})
             if not audio_ok:
                 rec.update(kept=False, drop_reason="inaudible" if not heard else "level_only" if heard == ["loudness"]
-                           else "too_weak")
+                           else "too_weak" if not strong else "recipe_gate")
             elif not rec.get("request"):
                 rec.update(kept=False, drop_reason="llm_quota")
             else:
@@ -395,8 +428,21 @@ def run(args: argparse.Namespace) -> None:
     if stored and args.mix and args.mix != stored:
         raise SystemExit(f"{out} was made with --mix {stored}; use a new --out for --mix {args.mix}")
     mix = stored or args.mix or "v3"
+    rmoves, rcounts = [], {}
     if args.label_only:
         print("label only: no new edits")
+    elif mix == "recipe":
+        if args.split == "test":
+            raise SystemExit("recipe edits are for training only: the test set's edits must not come from recipes")
+        mix_file.write_text(mix + "\n")
+        rmoves = R.load_moves()
+        # how many patches each move fits, on a fixed sample of train patches (balances the moves, see recipes.py)
+        sample = [e for e in list_patches() if e.split == "train" and e.category in args.categories]
+        random.Random(f"{args.seed}-recipe-fit").shuffle(sample)
+        states = [(parse_patch(c := canonical_patch(e, r), e.category), c) for e in sample[:150]]
+        rcounts = R.fit_counts(rmoves, [(st, c) for st, c in states if not st.uses_scene_b])
+        print(f"edit mix: recipe ({len(rmoves)} tutorial steps; {sum(1 for v in rcounts.values() if v)} fit "
+              f"sample patches)")
     else:
         mix_file.write_text(mix + "\n")
         print(f"edit mix: {mix} {MIXES[mix]} (rest: random single knobs)")
@@ -464,11 +510,17 @@ def run(args: argparse.Namespace) -> None:
         prng = random.Random(f"{args.seed}-{entry.id}")
         pool = build_pool(r, entry, args.pool_size, prng)
         new = []
-        for j, edit in enumerate(make_edits(st, pool, prng, args.edits_per_patch, moves, ranges, mix=mix,
-                                                 block_stats=block_stats)):
+        if mix == "recipe":
+            redits = R.recipe_edits(st, canon, rmoves, rcounts, prng, args.edits_per_patch)
+            todo_edits = [(x.edit, x) for x in redits]
+        else:
+            todo_edits = [(e, None) for e in make_edits(st, pool, prng, args.edits_per_patch, moves, ranges, mix=mix,
+                                                         block_stats=block_stats)]
+        for j, (edit, rx) in enumerate(todo_edits):
             ex_id = f"{entry.id}_{j:02d}"
-            # Too weak to hear clearly? Same knobs and direction, bigger step (x2, then x4).
-            for factor in (1, 2, 2):
+            # Too weak to hear clearly? Same knobs and direction, bigger step (x2, then x4). Not recipe steps:
+            # their amounts are the tutorial's.
+            for factor in ((1,) if rx else (1, 2, 2)):
                 cand = edit.scaled(factor, ranges)
                 if factor > 1 and cand.changes == edit.changes:  # already at the knob limit
                     break
@@ -481,6 +533,7 @@ def run(args: argparse.Namespace) -> None:
                     break
             heard = audible(d, thr)
             strong = strength(d, thr) >= MIN_STRENGTH
+            gate_ok = rx.gate_ok(d, thr) if rx else True
             targets = {t for c in edit.changes for t in KNOBS[c.param].targets}
             has_audio = args.audio == "all" or (
                 args.audio == "sample" and int(hashlib.sha1(ex_id.encode()).hexdigest(), 16) % 1000 < args.audio_sample * 1000)
@@ -497,10 +550,15 @@ def run(args: argparse.Namespace) -> None:
                        change_db=change_db(before, after), timbre_db=timbre_db, repeat_db=repeat_db, audio=has_audio,
                        target_features=sorted(targets), target_moved=bool(targets & set(heard)),
                        effect=describe(d, thr), effect_words=describe(d, thr, numbers=False, max_items=6),
-                       strength=strength(d, thr), kept=strong and heard != ["loudness"],
+                       strength=strength(d, thr), kept=strong and heard != ["loudness"] and gate_ok,
                        drop_reason=("inaudible" if not heard else "level_only" if heard == ["loudness"]
-                                    else "too_weak" if not strong else ""),
+                                    else "too_weak" if not strong else "recipe_gate" if not gate_ok else ""),
                        patch_text=patch_struct, patch_text_flat=patch_flat)
+            if rx:  # what the tutorial step means (the request is written from it), and what was added first
+                mv = rx.move
+                rec.update(recipe_goal=mv["goal"], recipe_style=mv.get("style") or "",
+                           recipe_expect_text=mv["expect_text"], recipe_expect=mv.get("expect") or {},
+                           recipe_gate=rx.gate, recipe_source=mv["source"], foundation=rx.foundation)
             if rec["kept"] and args.research:
                 from .research_features import describe_research
                 rf1 = research_features(after, cfg.sample_rate)
@@ -512,7 +570,8 @@ def run(args: argparse.Namespace) -> None:
             new.append(rec)
             mark = "keep" if rec["kept"] else "wait" if rec["drop_reason"] == "llm_quota" else "drop"
             src = (f"move{edit.move + 1}" if edit.source == "move" else
-                   f"tx:{edit.module}" if edit.source == "transplant" else edit.source)
+                   f"tx:{edit.module}" if edit.source == "transplant" else
+                   f"rcp:{edit.recipe}" if edit.source == "recipe" else edit.source)
             why = rec["drop_reason"] or ""
             print(f"   [{mark}] {src:6} {rec['edit_human'].replace(chr(10), ' | ')[:90]}  {why}")
             if rec.get("ratings"):
@@ -649,8 +708,9 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--split", default="train", choices=["train", "val", "test"])
     ap.add_argument("--patches", nargs="*", help="explicit patch paths relative to the Surge folder")
     ap.add_argument("--pool-size", type=int, default=30, help="candidate partners for preset-pair/transplant edits")
-    ap.add_argument("--mix", choices=sorted(MIXES), default=None,
-                    help="edit sources (edits.MIXES); default v3 for a new run, the stored mix when resuming")
+    ap.add_argument("--mix", choices=sorted(MIXES) + ["recipe"], default=None,
+                    help="edit sources (edits.MIXES, or recipe: recipes.py); default v3 for a new run, the stored mix "
+                         "when resuming")
     ap.add_argument("--no-llm", action="store_true", help="render and measure only; kept edits wait for a later run with an LLM (drop_reason llm_quota)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", default="data/runs/pilot")

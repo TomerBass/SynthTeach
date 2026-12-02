@@ -21,6 +21,8 @@ QUEUE=(  # name | the run's original arguments (resuming needs the same patch se
   "train_types|--n-patches 150 --edits-per-patch 2 --mix types --seed 3 --split train --audio sample"
   "train_v3|--n-patches 600 --edits-per-patch 4 --mix v3 --seed 2 --split train --audio sample"
   "train_drive|--n-patches 400 --edits-per-patch 3 --mix drive --seed 1 --split train --audio sample"
+  # 2026-12-02 (Tomer): tutorial recipe steps (synthteach.recipes), before the big v2 runs
+  "train_recipe|--n-patches 400 --edits-per-patch 3 --mix recipe --seed 4 --split train --audio sample"
   "val_v2|--n-patches 1000 --edits-per-patch 6 --mix v2 --split val --audio sample"
   "train_v2|--n-patches 2000 --edits-per-patch 6 --mix v2 --split train --audio sample"
 )
