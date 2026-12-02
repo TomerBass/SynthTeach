@@ -97,6 +97,8 @@ FMT = {
     "db_depth": lambda v: f"{v:+.1f} dB",
     "eq_gain": lambda v: f"{v:+.1f} dB",
     "osc_type": lambda v: _pick(OSC_TYPES, v),
+    "mute": lambda v: "muted" if v >= 0.5 else "on",
+    "fx_type": lambda v: FX_TYPES.get(int(round(v)), "empty" if round(v) == 0 else f"type {int(round(v))}"),
     "filter_type": lambda v: _pick(FILTER_TYPES, v),
 }
 
@@ -378,6 +380,49 @@ OSC_DEFAULT_TAGS: dict[int, tuple[str, ...]] = {  # type -> attributes of a_osc{
 }
 
 
+# ---------------------------------------------------------------- effects added to an empty slot (2026-12-02)
+# Recipe edits (recipes.py) may add an effect the patch lacks into a free scene-A insert slot. An empty slot has no
+# tags in the XML; the new effect starts from typical real settings: per type, the train-split preset slot closest to
+# the median of all train slots holding that type (named below). The edit's own changes (e.g. its mix) then apply.
+FX_ADD_SLOTS = ("a1", "a2", "a3", "a4")
+FX_DEFAULT_TAGS: dict[int, tuple[str, ...]] = {  # type -> attributes of fx{n}_p0..p11
+    9: (  # Harmonicscape
+        'type="2" value="-7.025090"', 'type="2" value="-3.080368"', 'type="2" value="0.384977"',
+        'type="2" value="0.157444"', 'type="2" value="-22.254700" deactivated="0"', 'type="2" value="56.212502" deactivated="0"',
+        'type="2" value="0.250000"', 'type="2" value="8.636940"', 'type="0" value="0"',
+        'type="0" value="0"', 'type="0" value="0"', 'type="0" value="0"'),
+    3: (  # Smoothy Hollow
+        'type="2" value="0.000000"', 'type="2" value="-0.625000"', 'type="2" value="0.283929"',
+        'type="2" value="-1.352413" deactivated="0"', 'type="2" value="0.817857"', 'type="2" value="0.747321"',
+        'type="2" value="0.418750"', 'type="2" value="0.000000"', 'type="0" value="4"',
+        'type="2" value="0.000000"', 'type="0" value="1"', 'type="2" value="0.000000" deactivated="1"'),
+    12: (  # Bright String Glide
+        'type="0" value="2"', 'type="0" value="1"', 'type="2" value="-1.972141"',
+        'type="2" value="0.000000"', 'type="2" value="4.000000"', 'type="2" value="60.000000"',
+        'type="2" value="7.020000"', 'type="2" value="0.333330"', 'type="2" value="0.000000"',
+        'type="2" value="12.000000"', 'type="2" value="-1.000000"', 'type="0" value="0"'),
+    1: (  # Flawed Science
+        'type="2" value="-1.000000" temposync="1"', 'type="2" value="-0.415038" temposync="1" deactivated="0"', 'type="2" value="0.484821" extend_range="0" deform_type="1"',
+        'type="2" value="0.334821" extend_range="0"', 'type="2" value="-14.105346" deactivated="0"', 'type="2" value="43.901775" deactivated="0"',
+        'type="2" value="-1.179463"', 'type="2" value="0.091071" extend_range="0"', 'type="2" value="0.000000"',
+        'type="0" value="0"', 'type="2" value="1.000000"', 'type="2" value="0.000000"'),
+    2: (  # Buggy Brass
+        'type="2" value="-5.188394"', 'type="0" value="3"', 'type="2" value="0.540177"',
+        'type="2" value="0.888391"', 'type="2" value="0.479464"', 'type="2" value="-11.400028" deactivated="0"',
+        'type="2" value="14.850006"', 'type="2" value="-4.371426"', 'type="2" value="39.337486" deactivated="0"',
+        'type="2" value="1.000000"', 'type="2" value="0.000000"', 'type="0" value="0"'),
+}
+
+
+def add_fx_slot(patch: SurgePatch, n: int, t: int) -> SurgePatch:
+    """Put effect type t, at its default settings, into empty FX slot n (XML numbering, see FX_SLOTS)."""
+    if f"<fx{n}_type " in patch.xml:
+        raise ValueError(f"FX slot {n} is not empty in {patch.name!r}")
+    tags = f'<fx{n}_type type="0" value="{t}" />' + "".join(
+        f"<fx{n}_p{i} {a} />" for i, a in enumerate(FX_DEFAULT_TAGS[t]))
+    return patch._replace(xml=patch.xml.replace("</parameters>", tags + "</parameters>", 1))
+
+
 def osc_default(t: int, idx: int) -> float:
     """Surge's default for setting param{idx} of oscillator type t (a switch target)."""
     return float(re.search(r'value="([^"]*)"', OSC_DEFAULT_TAGS[t][idx]).group(1))
@@ -414,9 +459,24 @@ def _type_knobs() -> list[Knob]:
     return k
 
 
+def _foundation_knobs() -> list[Knob]:
+    """Switches that recipe edits (recipes.py) flip when a patch lacks what a recipe step needs: unmute oscillator
+    2 / 3 or the noise, or put an effect into an empty insert slot. Never active and not editable, like the types:
+    other edit sources never pick them and the patch texts of earlier runs stay as they were."""
+    k = [Knob(f"a_mute_o{i}", f"Osc {i}", "oscillator", 0, 1, "mute", is_int=True, editable=False,
+              targets=("loudness", "richness", "beating", "spread")) for i in (2, 3)]
+    k.append(Knob("a_mute_noise", "Noise", "level", 0, 1, "mute", is_int=True, editable=False,
+                  targets=("noisiness", "air", "brightness")))
+    for slot in FX_ADD_SLOTS:
+        k.append(Knob(f"fx_{slot}_type", f"Insert {slot[1]} effect", "effects", 0, max(FX_TYPES), "fx_type",
+                      is_int=True, editable=False, targets=_SPACE + _MOTION, xml=(f"fx{FX_SLOTS[slot]}_type",)))
+    return k
+
+
 KNOBS: dict[str, Knob] = _build_knobs()
 KNOBS.update({x.param: x for x in _extra_knobs()})
 KNOBS.update({x.param: x for x in _type_knobs()})
+KNOBS.update({x.param: x for x in _foundation_knobs()})
 # type-specific oscillator knob -> (oscillator, type), e.g. a_osc1_classic_shape -> (1, 0)
 OSC_KNOB_TYPE = {osc_knob(i, t, key): (i, t) for i in (1, 2, 3) for t, plist in OSC_PARAMS.items()
                  for key, *_ in plist}
@@ -494,6 +554,7 @@ def parse_patch(patch: SurgePatch, category: str = "") -> PatchState:
     # effect knobs read their slot's XML param (only when the slot holds that effect type)
     for slot, n in FX_SLOTS.items():
         t = int(values.get(f"fx{n}_type", 0))
+        values[f"fx_{slot}_type"] = float(t)
         for name, idx, *_ in FX_PARAMS.get(t, []):
             values[f"fx_{slot}_{FX_KEY[t]}_{name}"] = values.get(f"fx{n}_p{idx[0]}", 0.0)
     for m in mods:  # routing-depth knobs

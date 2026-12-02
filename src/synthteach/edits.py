@@ -12,6 +12,7 @@ Sources:
             unison block, an LFO with its routings, or an effect's settings. A designer set those knobs
             together, so the edit is several coordinated knobs with real values (not one knob, not a guess).
             The "drive" mix adds the waveshaper (Surge's drive stage: type + drive), on, off or another type.
+    recipe  a sound-design step from a tutorial (recipes.py, --mix recipe; made by the pipeline, not make_edits)
 v3 (default for new runs, 2026-11-23) adds ~235 knobs (Knob.extra): each oscillator type's shape settings, FM and
 ring mod, low cut / filter feedback / balance / pre-filter gain, noise color, character, stereo width, envelope
 curves and modes, LFO envelopes / deform / phase / polarity and the scene LFOs; and blocks osc, fm, filter_extra,
@@ -30,7 +31,7 @@ from dataclasses import asdict, dataclass, replace
 from .fxp import SurgePatch
 from .knobs import (FILTER_TYPES, FX_KEY, FX_PARAMS, FX_SLOTS, KNOBS, LFO_SOURCES, MOD_TARGETS, OSC_DEFAULT_TAGS,
                     SEND_LEVEL, LFO_ENV, OSC_PARAMS, UNISON_OSC_TYPES, WS_TYPES, PatchState, knob_vector, mod_knob,
-                    osc_default, osc_knob, switch_osc_type)
+                    add_fx_slot, osc_default, osc_knob, switch_osc_type)
 
 AMOUNTS = {"small": 0.10, "medium": 0.25, "large": 0.50}
 MOVE_SCALES = {"small": 0.5, "medium": 1.0, "large": 2.0}
@@ -58,15 +59,18 @@ class Edit:
     move: int = -1         # for move edits: PCA move index (0-based)
     scale: float = 1.0     # >1 when the pipeline enlarged a too-weak edit (see `scaled`)
     module: str = ""       # for transplant edits: which block was copied (filter, amp_env, unison, lfo, fx_<type>)
+    recipe: str = ""       # for recipe edits: the recipe step's id (recipes.py)
 
     def apply(self, patch: SurgePatch) -> SurgePatch:
-        # Oscillator type switches first: they reset that oscillator's settings to the new type's defaults
-        # (knobs.switch_osc_type), which the edit's own changes for the new type then set. Stable sort: edits
-        # without a type switch apply in their own order, as before.
-        is_switch = lambda c: c.param in KNOBS and KNOBS[c.param].unit == "osc_type"
-        for c in sorted(self.changes, key=lambda c: not is_switch(c)):
+        # An effect added to an empty insert slot first (knobs.add_fx_slot: its default settings), then oscillator
+        # type switches: they reset that oscillator's settings to the new type's defaults (knobs.switch_osc_type),
+        # which the edit's own changes then set. Stable sort: edits without these apply in their own order, as before.
+        unit = lambda c: KNOBS[c.param].unit if c.param in KNOBS else ""
+        for c in sorted(self.changes, key=lambda c: {"fx_type": 0, "osc_type": 1}.get(unit(c), 2)):
             k = KNOBS.get(c.param)
-            if is_switch(c):
+            if unit(c) == "fx_type":
+                patch = add_fx_slot(patch, int(k.xml_params[0][2:-5]), int(round(c.new)))
+            elif unit(c) == "osc_type":
                 patch = switch_osc_type(patch, int(c.param[5]), int(round(c.new)))
             elif k is not None and k.route:  # modulation depth
                 patch = patch.set_route(k.route[1], k.route[0], c.new)

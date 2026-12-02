@@ -32,7 +32,7 @@ from . import features as F
 from .decompose import CHANGES, Breakdown, Part, check
 from .edits import Change, Edit
 from .fxp import SurgePatch
-from .knobs import KNOBS, OSC_DEFAULT_TAGS, OSC_KNOB_TYPE, PatchState, guard_artifacts, parse_patch
+from .knobs import FX_DEFAULT_TAGS, FX_KEY, KNOBS, OSC_DEFAULT_TAGS, OSC_KNOB_TYPE, PatchState, guard_artifacts, parse_patch
 
 RUNS = Path("data/runs")
 OUT = Path("data/baselines")
@@ -90,14 +90,19 @@ def validate(pred: list[tuple[str, float]], st: PatchState) -> tuple[list[Change
     if not pred:
         return [], "no prediction"
     out: dict[str, Change] = {}
+    # effects added to an empty insert slot (recipe edits): slot -> key of the new effect's settings
+    added = {p[3:5]: FX_KEY.get(int(round(new)), "") for p, new in pred
+             if p in KNOBS and KNOBS[p].unit == "fx_type" and round(new) in FX_DEFAULT_TAGS}
     for p, new in pred:
         k = KNOBS.get(p)
         if k is None:
             return [], f"unknown knob {p}"
         if not (k.lo - 1e-6 <= new <= k.hi + 1e-6):
             return [], f"{p} out of range"
-        if p.startswith("fx_") and p not in st.values:  # that slot does not hold that effect type
-            return [], f"{p}: no such effect in the patch"
+        if k.unit == "fx_type" and (round(new) not in FX_DEFAULT_TAGS or st.v(p) != 0):
+            return [], f"{p}: can only add a delay, reverb, chorus, phaser or flanger to an empty slot"
+        if p.startswith("fx_") and p not in st.values and not (p[3:5] in added and p.startswith(f"fx_{p[3:5]}_{added[p[3:5]]}_")):
+            return [], f"{p}: no such effect in the patch"  # that slot does not hold (and does not get) that type
         if k.unit == "osc_type" and round(new) != st.v(p) and round(new) not in OSC_DEFAULT_TAGS:
             return [], f"{p}: can't switch to that type"
         out[p] = Change(p, st.v(p), float(round(new)) if k.is_int else float(new))
