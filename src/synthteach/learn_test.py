@@ -46,7 +46,10 @@ from .text import edit_to_text, patch_to_text
 OUT = Path("data/learn_test")
 # *_types (2026-11-26): oscillator / filter type switches (edits.TYPE_KINDS)
 # *_two (2026-11-30): two-effect requests (two_effect.py), from test 4; val_two is reported as its own column
-TRAIN_RUNS = ["train_v1", "pilot_v3", "pilot_v4", "train_v2", "train_drive", "train_v3", "train_types", "train_two"]
+# train_recipe (2026-12-03): tutorial recipe steps (recipes.py), train only; kept by the recipe's words, so the
+# checker's "match" is not required for them (see load_examples)
+TRAIN_RUNS = ["train_v1", "pilot_v3", "pilot_v4", "train_v2", "train_drive", "train_v3", "train_types", "train_two",
+              "train_recipe"]
 VAL_RUNS = ["val_v1", "val_v2", "val_v3", "val_types", "val_two"]
 # Test 2 (2026-11-26): do the new train labels help? (train_v3 = v3 mix, mostly transplant edits like val; test 1 had
 # 61% multi-knob train edits but only 11 transplants vs 43/90 in val, and still output 1 knob almost always.) The train order puts the examples
@@ -77,7 +80,9 @@ SYSTEM = ("You edit Surge XT synth patches. Given a request and the current patc
 
 # ------------------------------------------------------------------ data
 def load_examples(runs: list[str]) -> list[dict]:
-    """Like evaluate.load_examples, but skips a half-written last line (train_v2 is still being generated)."""
+    """Like evaluate.load_examples, but skips a half-written last line (train_v2 is still being generated).
+    Kept examples whose request passed the checker ("match"); recipe examples by their own rule
+    (pipeline.recipe_verdict: the recipe's words, dropped only if a main ask moved the opposite way)."""
     out = []
     for run in runs:
         if not (RUNS / run / "examples.jsonl").exists():  # a listed run not generated yet
@@ -87,7 +92,7 @@ def load_examples(runs: list[str]) -> list[dict]:
                 r = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            if r.get("kept") and r.get("request") and r.get("check") == "match":
+            if r.get("kept") and r.get("request") and (r.get("check") == "match" or r.get("source") == "recipe"):
                 r["_run"] = run
                 out.append(r)
     return out

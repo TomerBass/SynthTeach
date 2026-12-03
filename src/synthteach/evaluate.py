@@ -59,11 +59,12 @@ def _span(p: str) -> float:
 
 def main_change(rec: dict) -> dict:
     """The gold edit's main change = the knob behind what the request asks for. For a new LFO routing, its
-    depth. Otherwise the change whose knob is expected to move a main part of the request (e.g. "brighter" ->
+    depth. For a recipe edit, the tutorial step itself (stored first; the rest are its other knobs and any added
+    foundation). Otherwise the change whose knob is expected to move a main part of the request (e.g. "brighter" ->
     the cutoff, not the sustain that also changed), then the edit's strongest audible effect; ties and
     no-match -> the largest step relative to the knob's range."""
     ch = rec["changes"]
-    if rec["source"] == "lfo" or len(ch) == 1:
+    if rec["source"] in ("lfo", "recipe") or len(ch) == 1:
         return ch[0]
     step = lambda c: abs(c["new"] - c["old"]) / _span(c["param"])
     thr = rec["thresholds"]
