@@ -56,7 +56,9 @@ THRESHOLDS = {
     "attack": 0.5, "decay": 0.32, "sustain": 2.0, "release": 1.9, "tail": 3.0, "echo": 5.0,
     # evolution / modulation
     "onset_bright": 0.2, "sweep_time": 0.4, "movement": 0.05, "tremolo": 1.5, "beating": 1.5, "vibrato": 8.0,
-    # mod_rate (octaves of LFO speed): 0.3 = x1.23 is a first guess, to check by ear (listening page rate_v1)
+    # mod_rate (octaves of LFO speed): 0.3 = x1.23. Listening check 2026-12-04 (one listener, plain saw, tremolo /
+    # vibrato / filter wobble): x1.23 and x1.52 heard in the right direction 6/6, x1.11 2/3, x1.05 0/3, identical pairs
+    # never called faster/slower. On 6 real presets x1.41 / x0.71 was heard right only 2/6 (busy sounds mask it).
     "mod_rate": 0.3,
     # stereo
     "width": 3.0, "correlation": 0.1,
