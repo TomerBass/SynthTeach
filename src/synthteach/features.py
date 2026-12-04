@@ -16,7 +16,9 @@ Envelope (T)        attack, decay, sustain, release (log2 s / dB), tail (dB ener
 Evolution/mod (E/M) onset_bright (oct: start of note vs held part), sweep_time (log2 s of that brightness
                     excess; NaN = not measured when there is no burst, since 2026-11-30), movement (std of brightness),
                     tremolo (dB level pulsing), beating (dB pulsing inside harmonics, with the common level pulsing
-                    removed), vibrato (cents of the pitch wobble all harmonics share; fixed 2026-11-30, see _vibrato)
+                    removed), vibrato (cents of the pitch wobble all harmonics share; fixed 2026-11-30, see _vibrato),
+                    mod_rate (log2 Hz: how fast the audible pulsing / wobble / vibrato goes = the LFO speed; NaN =
+                    no clear periodic modulation; 2026-12-04, see _mod_rate)
 Stereo (W)          width (dB side/mid), correlation (L-R)
 
 Harmonic features need a clear pitch; they are NaN when there isn't one, and a NaN delta counts as
@@ -54,6 +56,8 @@ THRESHOLDS = {
     "attack": 0.5, "decay": 0.32, "sustain": 2.0, "release": 1.9, "tail": 3.0, "echo": 5.0,
     # evolution / modulation
     "onset_bright": 0.2, "sweep_time": 0.4, "movement": 0.05, "tremolo": 1.5, "beating": 1.5, "vibrato": 8.0,
+    # mod_rate (octaves of LFO speed): 0.3 = x1.23 is a first guess, to check by ear (listening page rate_v1)
+    "mod_rate": 0.3,
     # stereo
     "width": 3.0, "correlation": 0.1,
 }
@@ -78,6 +82,78 @@ def _mod_depth(track: np.ndarray, fps: float) -> float:
         return np.nan  # too short to tell (not "no modulation")
     resid = track - median_filter(track, size=max(int(0.4 * fps), 3), mode="nearest")
     return float(2 * np.sqrt(2) * resid.std())
+
+
+RATE_RANGE = (1.0, 20.0)  # Hz: up to where pulsing turns into roughness; the low end is 2.5 cycles per note
+# (~1.3 Hz on the 2 s note, ~1.8 Hz on the 1.5 s one): slower LFOs, common in pads, are not measured
+
+
+def _rate(track: np.ndarray, fps: float) -> tuple[float, float]:
+    """Speed of the periodic part of a track, as the Timbre Toolbox measures the frequency of energy modulation
+    (Peeters et al. 2011): remove a slow trend (here a 2nd-order polynomial, which keeps slow LFOs that a running
+    median would remove) and take the strongest spectral peak in RATE_RANGE. Returns (log2 Hz, peak-to-peak depth
+    of that sinusoid in the track's unit). The rate is NaN when the track is too short for 2.5 cycles or the peak
+    explains < 30 % of what moves (no clear rate: noise, random sample & hold, a one-way sweep), or the track does
+    not repeat itself one period later (autocorrelation < 0.6). Real presets (2026-12-04): without that check and
+    with only 2 cycles, the note's own swell / decay read as a ~1.1 Hz "LFO" in most patches whose real LFOs are
+    slower than a note (0.05-0.5 Hz), and the rate followed a doubled / halved LFO knob in only ~1 of 4 presets."""
+    n = len(track)
+    lo = max(RATE_RANGE[0], 2.5 * fps / max(n, 1))
+    if n < int(0.6 * fps) or lo >= RATE_RANGE[1]:
+        return np.nan, 0.0
+    t = np.arange(n) / fps
+    resid = track - np.polyval(np.polyfit(t, track, 2), t)
+    win = np.hanning(n)
+    nfft = 8 * (1 << int(np.ceil(np.log2(n))))
+    X = np.abs(np.fft.rfft(resid * win, nfft))
+    f = np.fft.rfftfreq(nfft, 1 / fps)
+    band = np.nonzero((f >= lo) & (f <= RATE_RANGE[1]))[0]
+    if not len(band):
+        return np.nan, 0.0
+    k = band[np.argmax(X[band])]
+    if k in (band[0], band[-1]):  # peak at the edge of the range = leakage from a slower / faster one
+        return np.nan, 0.0
+    kf = float(k)
+    if 0 < k < len(X) - 1:  # parabolic interpolation of the peak on log magnitude
+        a, b, c = np.log(X[k - 1:k + 2] + EPS)
+        if a - 2 * b + c < 0:
+            kf = k + 0.5 * (a - c) / (a - 2 * b + c)
+    amp = 2 * X[k] / win.sum()  # amplitude of the sinusoid at the peak
+    lag = int(round(nfft / kf))  # one period, in frames
+    a, b = resid[:-lag], resid[lag:]
+    repeats = (a * b).sum() / np.sqrt((a * a).sum() * (b * b).sum() + EPS) if 0 < lag < n else 0.0
+    if (amp ** 2 / 2) / (resid.var() + EPS) < 0.3 or repeats < 0.6:
+        return np.nan, float(2 * amp)
+    return float(np.log2(kf * fps / nfft)), float(2 * amp)
+
+
+def _mod_rate(mono: np.ndarray, sr: int, t0_s: float, t1_s: float, vibrato: tuple[float, float]) -> float:
+    """How fast the audible modulation goes (log2 Hz), whatever it moves: level (tremolo), tone colour (filter
+    wobble) or pitch (vibrato). Each of the three counts only when its depth is audible (tremolo / movement /
+    vibrato thresholds); with more than one, the rate of the one furthest above its threshold is used (not an
+    average: a resonant filter wobble also pulses the level, sometimes twice per cycle, and averaging 6 and 12 Hz
+    gave 8.5). NaN = no audible periodic modulation.
+    Tracks come from a finer analysis than the other features (21 ms frames, 187.5 per second), so pulsing up to
+    ~20 Hz is not smoothed away. Measured from when the note is near full level (t0_s) to its last loud frame."""
+    import librosa
+    seg = mono[int(t0_s * sr):int(t1_s * sr)]
+    if len(seg) < sr // 2:
+        return np.nan
+    n_fft, hop = 1024, 256
+    S = np.abs(librosa.stft(seg, n_fft=n_fft, hop_length=hop, center=False)) ** 2
+    freqs = librosa.fft_frequencies(sr=sr, n_fft=n_fft)
+    e = S.sum(0)
+    fps = sr / hop
+    level = 10 * np.log10(e + EPS)
+    bright = np.log2((freqs[:, None] * S).sum(0) / (e + EPS) + 1.0)
+    found = []  # (log2 Hz, depth / threshold)
+    for track, gate in ((level, THRESHOLDS["tremolo"]), (bright, 2 * np.sqrt(2) * THRESHOLDS["movement"])):
+        r, depth = _rate(track, fps)
+        if np.isfinite(r) and depth >= gate:
+            found.append((r, depth / gate))
+    if np.isfinite(vibrato[1]) and vibrato[0] >= THRESHOLDS["vibrato"]:
+        found.append((vibrato[1], vibrato[0] / THRESHOLDS["vibrato"]))
+    return float(max(found, key=lambda x: x[1])[0]) if found else np.nan
 
 
 def _ltas(mono: np.ndarray, n_fft: int, loud_db: float = 30.0) -> np.ndarray:
@@ -272,7 +348,7 @@ def _echo(tail: np.ndarray, sr: int, held_db: float) -> float:
     return float(np.clip(seg[i] - held_db + 40, 0, 40))
 
 
-def _vibrato(mono: np.ndarray, sr: int, f0: float, periodicity: float, t_full_s: float) -> float:
+def _vibrato(mono: np.ndarray, sr: int, f0: float, periodicity: float, t_full_s: float) -> tuple[float, float]:
     """Pitch wobble: track the energy-weighted centre frequency of each of the 3 strongest harmonics
     (200 Hz-3 kHz), remove each one's slow trend (0.4 s running median), and measure the peak-to-peak depth (cents)
     of the part all three share: a real vibrato moves all harmonics together, while detuned copies make each one
@@ -285,13 +361,13 @@ def _vibrato(mono: np.ndarray, sr: int, f0: float, periodicity: float, t_full_s:
     # 2026-11-30: gate on time-domain periodicity (_period); the old gate, spectral pitch clarity, is
     # destroyed by the very vibrato it should measure (NaN before and after on the pilot vibrato pair)
     if periodicity < 0.5:
-        return np.nan
+        return np.nan, np.nan
     n_fft, hop = 4096, 256
     P = np.abs(librosa.stft(mono, n_fft=n_fft, hop_length=hop)) ** 2 + 1e-14
     freqs = librosa.fft_frequencies(sr=sr, n_fft=n_fft)
     hs = [h for h in range(1, 40) if 200 <= h * f0 <= 3000]
     if not hs:
-        return np.nan
+        return np.nan, np.nan
     t = np.arange(P.shape[1])
     level = 10 * np.log10(P.sum(0))
     use = (level > level.max() - 30) & (t * hop / sr >= t_full_s)
@@ -299,8 +375,8 @@ def _vibrato(mono: np.ndarray, sr: int, f0: float, periodicity: float, t_full_s:
     hs = sorted(hs, key=lambda h: -np.median(P[np.abs(freqs - h * f0) < 0.3 * f0][:, use].sum(0)) if use.any() else 0)[:3]
     fps = sr / hop
     if use.sum() < int(0.6 * fps):
-        return np.nan
-    tracks, strong, levs = [], np.ones(int(use.sum()), bool), []
+        return np.nan, np.nan
+    tracks, strong, levs, raw = [], np.ones(int(use.sum()), bool), [], []
     total = 10 * np.log10(P[:, use].sum(0))
     for h in hs:
         band = np.abs(freqs - h * f0) < 0.25 * f0
@@ -315,8 +391,9 @@ def _vibrato(mono: np.ndarray, sr: int, f0: float, periodicity: float, t_full_s:
         fc = (freqs[band][:, None] * Pb).sum(0) / Pb.sum(0)
         c = 1200 * np.log2(fc / np.median(fc))
         tracks.append(c - median_filter(c, size=int(0.4 * fps), mode="nearest"))
+        raw.append(c)  # for the rate: the 0.4 s median distorts slow ramps (a 1.5 Hz saw read as 3 Hz)
     if strong.sum() < int(0.4 * fps):
-        return np.nan
+        return np.nan, np.nan
     tr = np.array(tracks)[:, strong]
     # The common (coherent) part: a vibrato moves all harmonics together; beating copies (unison) and filter
     # sweeps make each wander on its own. With k tracks t_i = v + n_i (n_i independent), var(mean) = var(v) +
@@ -332,7 +409,8 @@ def _vibrato(mono: np.ndarray, sr: int, f0: float, periodicity: float, t_full_s:
     # harmonic's own pulsing, which unison beating pushed past the cut-off).
     lev_common = 2 * np.sqrt(2) * np.array(levs).mean(0).std()  # all frames: 'strong' would hide the closed-filter dips
     filter_like = float(np.clip((11 - lev_common) / 3, 0, 1))
-    return float(2 * np.sqrt(2) * np.sqrt(max(v_var, 0.0)) * filter_like)
+    depth = float(2 * np.sqrt(2) * np.sqrt(max(v_var, 0.0)) * filter_like)
+    return depth, _rate(np.array(raw)[:, strong].mean(0), fps)[0]  # rate of the common pitch track (for mod_rate)
 
 
 # ---------------------------------------------------------------- per note
@@ -440,7 +518,9 @@ def note_features(stereo: np.ndarray, sr: int, start: float, off: float, end: fl
     out["tremolo"] = _mod_depth(rms_db[(idx >= t_full) & (idx <= last)], fps)
     out["beating"] = _beating(mono, sr, f0, clarity, t_full)
     f_per, periodicity = _period(mono, sr, note, t_full / fps)
-    out["vibrato"] = _vibrato(mono, sr, f_per, periodicity, t_full / fps)
+    vib = _vibrato(mono, sr, f_per, periodicity, t_full / fps)
+    out["vibrato"] = vib[0]
+    out["mod_rate"] = _mod_rate(mono, sr, t_full / fps, (last + 1) / fps, vib)
 
     # --- stereo
     out["width"] = max(_db((side ** 2).mean()) - _db((mid ** 2).mean()), -40.0)
@@ -468,7 +548,7 @@ def delta(before: dict[str, float], after: dict[str, float]) -> dict[str, float]
     removed, so a pure level change or an overall rebalance doesn't light up every band."""
     d = {}
     for k in FEATURES:
-        v = after[k] - before[k]
+        v = after.get(k, np.nan) - before.get(k, np.nan)  # a feature added later is missing from older measurements
         d[k] = float(v) if np.isfinite(v) else 0.0
     if max(before["noisiness"], after["noisiness"]) < NOISE_FLOOR:  # NaN compares False: kept as is (0 above)
         d["noisiness"] = 0.0
@@ -491,7 +571,9 @@ def noise_thresholds(noise: dict[str, float], base: dict[str, float] = THRESHOLD
 
 def audible(d: dict[str, float], thresholds: dict[str, float] = THRESHOLDS) -> list[str]:
     """Features whose change exceeds its threshold, largest (relative) first."""
-    hits = [(abs(d[k]) / thresholds[k], k) for k in FEATURES if abs(d[k]) >= thresholds[k]]
+    # .get: records measured before a feature existed (mod_rate, 2026-12-04) lack it -> no change
+    thr = lambda k: thresholds.get(k, THRESHOLDS[k])
+    hits = [(abs(d.get(k, 0.0)) / thr(k), k) for k in FEATURES if abs(d.get(k, 0.0)) >= thr(k)]
     return [k for _, k in sorted(hits, reverse=True)]
 
 
@@ -500,7 +582,7 @@ MIN_STRENGTH = 3.0  # main (non-loudness) effect must be >= 3x its audibility th
 
 def strength(d: dict[str, float], thresholds: dict[str, float] = THRESHOLDS) -> float:
     """How far the biggest non-loudness change is above its threshold (1 = just audible)."""
-    return max(abs(d[k]) / thresholds[k] for k in FEATURES if k != "loudness")
+    return max(abs(d.get(k, 0.0)) / thresholds.get(k, THRESHOLDS[k]) for k in FEATURES if k != "loudness")
 
 
 # Plain physical facts (not style adjectives): the writer LLM picks its own words from these.
@@ -538,10 +620,11 @@ _WORDS = {  # feature: (if it went up, if it went down, number format for logs)
     "tremolo": ("more level pulsing (tremolo)", "less level pulsing", "{:+.1f} dB"),
     "beating": ("more beating/shimmer inside the harmonics", "less beating inside the harmonics", "{:+.1f} dB"),
     "vibrato": ("more pitch wobble (vibrato)", "less pitch wobble", "{:+.0f} cents"),
+    "mod_rate": ("the pulsing / wobble goes faster", "the pulsing / wobble goes slower", "x{:.2f} speed"),
     "width": ("wider stereo image", "narrower stereo image", "{:+.1f} dB side/mid"),
     "correlation": ("left and right more alike (more mono)", "left and right less alike (more diffuse)", "{:+.2f}"),
 }
-_LOG2 = {"attack", "decay", "release", "sweep_time", "richness", "spread"}  # shown as ratios
+_LOG2 = {"attack", "decay", "release", "sweep_time", "richness", "spread", "mod_rate"}  # shown as ratios
 
 
 def _size(ratio: float) -> str:
@@ -564,5 +647,5 @@ def describe(d: dict[str, float], thresholds: dict[str, float] = THRESHOLDS, num
             val = 2 ** d[k] if k in _LOG2 else d[k]
             out.append(f"{word} ({fmt.format(val)})")
         else:
-            out.append(f"{_size(abs(d[k]) / thresholds[k])} {word}")
+            out.append(f"{_size(abs(d[k]) / thresholds.get(k, THRESHOLDS[k]))} {word}")
     return "; ".join(out) if out else "no clearly audible change"

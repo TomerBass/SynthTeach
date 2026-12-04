@@ -21,7 +21,8 @@ GROUP_OF = {"loudness": "Spectrum", "brightness": "Spectrum", "tilt": "Spectrum"
             **{b: "Bands" for b in F.BANDS}, "resonance": "Spectrum",
             **{k: "Harmonics" for k in ("fundamental", "oddeven", "harmslope", "richness", "spread", "noisiness")},
             **{k: "Envelope & space" for k in ("attack", "decay", "sustain", "release", "tail", "echo")},
-            **{k: "Movement" for k in ("onset_bright", "sweep_time", "movement", "tremolo", "beating", "vibrato")},
+            **{k: "Movement" for k in ("onset_bright", "sweep_time", "movement", "tremolo", "beating", "vibrato",
+                                       "mod_rate")},
             "width": "Stereo", "correlation": "Stereo"}
 
 

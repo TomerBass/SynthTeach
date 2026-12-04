@@ -231,7 +231,7 @@ def _build_knobs() -> dict[str, Knob]:
         ]
     for i in range(6):
         k += [
-            Knob(f"a_lfo{i}_rate", f"LFO {i + 1} rate", "modulation", -7, 9, "hz_log2", targets=("movement", "tremolo", "beating")),
+            Knob(f"a_lfo{i}_rate", f"LFO {i + 1} rate", "modulation", -7, 9, "hz_log2", targets=("movement", "tremolo", "beating", "mod_rate")),
             Knob(f"a_lfo{i}_magnitude", f"LFO {i + 1} amount", "modulation", 0, 1, "pct", targets=("movement", "tremolo", "beating")),
         ]
     k += [Knob("a_vca_level", "Amp level", "level", -48, 48, "db", editable=False)]
@@ -343,7 +343,7 @@ def _extra_knobs() -> list[Knob]:
     for i in range(12):
         lab = lfo_label(i)
         if i >= 6:  # scene LFOs: the voice LFOs' rate / amount / shape knobs exist already
-            k += [Knob(f"a_lfo{i}_rate", f"{lab} rate", "modulation", -7, 9, "hz_log2", extra=True, targets=mov),
+            k += [Knob(f"a_lfo{i}_rate", f"{lab} rate", "modulation", -7, 9, "hz_log2", extra=True, targets=mov + ("mod_rate",)),
                   Knob(f"a_lfo{i}_magnitude", f"{lab} amount", "modulation", 0, 1, "pct", extra=True, targets=mov),
                   Knob(f"a_lfo{i}_shape", f"{lab} shape", "modulation", 0, 5, "lfo_shape", is_int=True, extra=True,
                        targets=mov)]
