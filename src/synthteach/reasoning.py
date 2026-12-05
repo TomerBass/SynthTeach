@@ -93,7 +93,8 @@ narrower stereo reverb delay echo echoes tail pitch bright brighter dark darker 
 quicker slow slower fast faster clear clearer thick thicker thin thinner swell harmonic harmonics smooth smoother soft
 softer sharp sharper punch punchy wide narrow movement modulation onset fade noise noisy airy presence mids midrange
 distorted distortion gritty cleaner clean warm warmer rhythmic pulse pulsing tremolo vibrato wobble tight
-tighter""".split())
+tighter frequency frequencies upper lower brightness overall steady steadier static sustained distinct gradual start
+quiet""".split())
 
 
 def build_prompt(recs: list[dict]) -> str:
@@ -203,7 +204,12 @@ def run(recs: list[dict], out_file: Path, llm) -> tuple[int, bool]:
 
 
 def load(out_file: Path) -> list[dict]:
-    return [json.loads(l) for l in out_file.open()] if out_file.exists() else []
+    """The saved lines, with reuse re-checked against the current word lists (no LLM call)."""
+    rows = [json.loads(l) for l in out_file.open()] if out_file.exists() else []
+    for r in rows:
+        r["reused"] = reused_words(r["request"], r["means"])
+        r["usable"] = r["agree"] and not r["reused"]
+    return rows
 
 
 def report(rows: list[dict]) -> str:
