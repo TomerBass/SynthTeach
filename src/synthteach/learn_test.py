@@ -40,6 +40,7 @@ import numpy as np
 
 from .baselines import RANGES_FILE, Keyword, gold, load_ranges
 from .evaluate import METRICS, RUNS, Scorer, main_change, parse_edit_text, summarize
+from .features import too_quiet
 from .knobs import KNOBS
 from .text import edit_to_text, patch_to_text
 
@@ -200,6 +201,9 @@ def _key(r: dict) -> str:
 def split(seed: int = 0) -> tuple[list[dict], list[dict], int, int]:
     """-> train (PREV_SPLIT's examples first, then the new ones; each part shuffled), val, patches dropped, n old."""
     train, val = load_examples(TRAIN_RUNS), load_examples(VAL_RUNS)
+    # 2026-12-05: no train edits that leave the sound near-silent or >= 15 dB quieter (features.too_quiet); val is
+    # left as is, so its results stay comparable with test 4
+    train = [r for r in train if not too_quiet(r["features_before"], r["features_after"])]
     prev_val = set(json.loads(PREV_SPLIT.read_text()).get("val", [])) if PREV_SPLIT.exists() else set()
     if FREEZE_VAL and prev_val:  # same val examples as PREV_SPLIT (those still passing their check)
         val = [r for r in val if _key(r) in prev_val]
@@ -273,8 +277,10 @@ def export(out: Path) -> None:
     tok = AutoTokenizer.from_pretrained(MODEL)
     lens = [len(tok(x["input"] + x["raw"])["input_ids"]) for x in data["train"]]
     multi = lambda recs: f"{sum(len(r['changes']) > 1 for r in recs) / max(len(recs), 1):.0%} multi-knob"
+    quiet = sum(too_quiet(r["features_before"], r["features_after"]) for r in load_examples(TRAIN_RUNS))
     print(f"train {len(train)} = {n_old} from {PREV_SPLIT.parent.name} + {len(train) - n_old} new ({multi(train[n_old:])}); "
-          f"sizes {sizes}; ({clash} patches shared with val dropped), val {len(val)} ({multi(val)}) "
+          f"sizes {sizes}; ({clash} patches shared with val dropped, {quiet} too-quiet edits left out), "
+          f"val {len(val)} ({multi(val)}) "
           f"{dict(Counter(r['_run'] for r in val))}; tokens per example median {int(np.median(lens))}, "
           f"max {max(lens)}; data {len(blob) / 1e6:.1f} MB -> {out / 'learn_test_colab.ipynb'}")
 

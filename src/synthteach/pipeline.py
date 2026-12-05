@@ -42,7 +42,8 @@ from .catalog import PatchEntry, list_patches
 from .patch_table import canonical_patch, load_state
 from .cochange import MOVES_FILE, RANGES_FILE, load_block_stats, load_moves, load_ranges
 from .edits import MIXES, make_edits
-from .features import FEATURES, MIN_STRENGTH, audible, delta, describe, features, noise_thresholds, strength
+from .features import (FEATURES, MIN_STRENGTH, audible, delta, describe, features, noise_thresholds, strength,
+                       too_quiet)
 from .recipes import expected_moved
 from .knobs import KNOBS, PatchState, guard_artifacts, parse_patch
 from .render import SurgeRenderer
@@ -307,7 +308,8 @@ def remeasure(out: Path, research: bool = True, keep_research: bool = False,
             heard = audible(d, thr)
             strong = strength(d, thr) >= MIN_STRENGTH
             gate_ok = not rec.get("recipe_gate") or expected_moved({"expect": rec.get("recipe_expect")}, d, thr)
-            audio_ok = strong and heard != ["loudness"] and gate_ok
+            quiet = too_quiet(f0, f1)
+            audio_ok = strong and heard != ["loudness"] and gate_ok and not quiet
             # what the published models (and wet.py) measured is not ours to change: carry it over
             extra_d = {k: v for k, v in (rec.get("delta") or {}).items() if k not in FEATURES} if keep_research else {}
             extra_t = {k: v for k, v in (rec.get("thresholds") or {}).items() if k not in FEATURES} if keep_research else {}
@@ -333,7 +335,7 @@ def remeasure(out: Path, research: bool = True, keep_research: bool = False,
                            delta={**rec["delta"], **rd}, thresholds={**rec["thresholds"], **rthr})
             if not audio_ok:
                 rec.update(kept=False, drop_reason="inaudible" if not heard else "level_only" if heard == ["loudness"]
-                           else "too_weak" if not strong else "recipe_gate")
+                           else "too_quiet" if quiet else "too_weak" if not strong else "recipe_gate")
             elif not rec.get("request"):
                 rec.update(kept=False, drop_reason="llm_quota")
             else:
@@ -455,6 +457,9 @@ def run(args: argparse.Namespace) -> None:
             return
         if not guard_echo(rec, out):
             return
+        if too_quiet(rec["features_before"], rec["features_after"]):  # don't spend LLM quota on it
+            rec.update(kept=False, drop_reason="too_quiet")
+            return
         try:
             label(rec, writer, args.seed, out)
         except L.QuotaExhausted as e:
@@ -534,6 +539,7 @@ def run(args: argparse.Namespace) -> None:
             heard = audible(d, thr)
             strong = strength(d, thr) >= MIN_STRENGTH
             gate_ok = rx.gate_ok(d, thr) if rx else True
+            quiet = too_quiet(f0, f1)
             targets = {t for c in edit.changes for t in KNOBS[c.param].targets}
             has_audio = args.audio == "all" or (
                 args.audio == "sample" and int(hashlib.sha1(ex_id.encode()).hexdigest(), 16) % 1000 < args.audio_sample * 1000)
@@ -550,9 +556,10 @@ def run(args: argparse.Namespace) -> None:
                        change_db=change_db(before, after), timbre_db=timbre_db, repeat_db=repeat_db, audio=has_audio,
                        target_features=sorted(targets), target_moved=bool(targets & set(heard)),
                        effect=describe(d, thr), effect_words=describe(d, thr, numbers=False, max_items=6),
-                       strength=strength(d, thr), kept=strong and heard != ["loudness"] and gate_ok,
+                       strength=strength(d, thr), kept=strong and heard != ["loudness"] and gate_ok and not quiet,
                        drop_reason=("inaudible" if not heard else "level_only" if heard == ["loudness"]
-                                    else "too_weak" if not strong else "recipe_gate" if not gate_ok else ""),
+                                    else "too_quiet" if quiet else "too_weak" if not strong
+                                    else "recipe_gate" if not gate_ok else ""),
                        patch_text=patch_struct, patch_text_flat=patch_flat)
             if rx:  # what the tutorial step means (the request is written from it), and what was added first
                 mv = rx.move

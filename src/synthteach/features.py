@@ -581,6 +581,17 @@ def audible(d: dict[str, float], thresholds: dict[str, float] = THRESHOLDS) -> l
 
 MIN_STRENGTH = 3.0  # main (non-loudness) effect must be >= 3x its audibility threshold to be kept
 
+# An edit that makes the sound (nearly) vanish is not kept: its "after" features describe near-silence (e.g. cutoff
+# to 14 Hz read as "darker x49" while the note is 39 dB quieter), and the request written from them can't be heard.
+# Listening check 2026-12-05 (Tomer): such an original edit was "can't be heard". ~4% of kept train edits.
+SILENCE_DB = -50.0      # loudness after the edit at or below this = near-silent
+MAX_LEVEL_DROP = 15.0   # dB: a bigger drop in loudness drowns the edit's other changes
+
+
+def too_quiet(before: dict[str, float], after: dict[str, float]) -> bool:
+    """True if the edit leaves the sound near-silent or much quieter (see SILENCE_DB, MAX_LEVEL_DROP)."""
+    return after["loudness"] <= SILENCE_DB or after["loudness"] - before["loudness"] <= -MAX_LEVEL_DROP
+
 
 def strength(d: dict[str, float], thresholds: dict[str, float] = THRESHOLDS) -> float:
     """How far the biggest non-loudness change is above its threshold (1 = just audible)."""
