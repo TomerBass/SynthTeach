@@ -27,11 +27,11 @@ QUEUE=(  # name | the run's original arguments (resuming needs the same patch se
   "train_v2|--n-patches 2000 --edits-per-patch 6 --mix v2 --split train --audio sample"
 )
 # 2026-12-05 (Tomer: "prioritize it"): the sound-reasoning lines (synthteach.reasoning) get the day's quota first;
-# now the 50-example pilot (a no-op once done). Exit 3 = quota used up -> nothing is left for labelling either.
-echo "$(date '+%F %T') reasoning pilot: labelling"
-.venv/bin/python -u -m synthteach.reasoning pilot >> data/runs/reasoning.log 2>&1
+# 2026-12-05 (Tomer: "run all"): every train example (resumes; a no-op once done). Exit 3 = quota used up.
+echo "$(date '+%F %T') reasoning lines: labelling"
+.venv/bin/python -u -m synthteach.reasoning all >> data/runs/reasoning.log 2>&1
 code=$?
-echo "$(date '+%F %T') reasoning pilot: exit $code | $(grep -E 'reasoning lines \(' data/runs/reasoning.log | tail -1 | sed 's/^ *//')"
+echo "$(date '+%F %T') reasoning lines: exit $code | $(grep -E 'reasoning lines \(' data/runs/reasoning.log | tail -1 | sed 's/^ *//')"
 if [ $code -eq 3 ]; then
   echo "$(date '+%F %T') LLM quota used up -> stopping; re-run this script tomorrow"; exit 0
 fi
