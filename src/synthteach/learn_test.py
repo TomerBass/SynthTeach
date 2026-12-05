@@ -73,6 +73,11 @@ MAIN_FIRST = True
 # Test 2c (2026-11-29): leave out the target changes that make no audible difference in that patch (dead_knobs.py,
 # leave-one-out render). The patch input and the request stay the same; only the target loses those lines.
 DROP_DEAD = True
+# Test 5 (planned 2026-12-08, Tomer: "in 3 days ... a test to estimate the quality" of the sound-reasoning lines,
+# reasoning.py): two runs on the same train examples, the ones that have a usable line so far (they go first in the
+# train order): "units" (edit + explanation, as before) and "lines" (the line "Means: ... / Parts: ...", then the
+# same edit + explanation). Same val; scored the same way (parse_units skips the line).
+REASONING_ARM = True
 MODEL = "Qwen/Qwen2.5-1.5B-Instruct"
 SYSTEM = ("You edit Surge XT synth patches. Given a request and the current patch, reply with the knob changes, "
           "one per line as 'param: old -> new', then 'Explanation:' and two sentences on what changed and what "
@@ -216,7 +221,7 @@ def split(seed: int = 0) -> tuple[list[dict], list[dict], int, int]:
     return old + new, val, len(clash), len(old)
 
 
-def _notebook(data_b64: str, n_train: int, n_val: int, sizes: list[int]) -> dict:
+def _notebook(data_b64: str, n_train: int, n_val: int, sizes: list[int], formats: list[str]) -> dict:
     trainer = Path(__file__).with_name("colab_train.py").read_text().split('\nif __name__ == "__main__":')[0]
     md = lambda s: {"cell_type": "markdown", "metadata": {}, "source": s}
     code = lambda s, **meta: {"cell_type": "code", "metadata": meta, "execution_count": None, "outputs": [],
@@ -228,7 +233,7 @@ def _notebook(data_b64: str, n_train: int, n_val: int, sizes: list[int]) -> dict
             "cells": [
                 md("# SynthTeach learning test\n\nDoes a small model (Qwen2.5-1.5B-Instruct + LoRA) learn to edit "
                    f"synth patches from the synthetic data? Trains on {n_train} examples (subsets of "
-                   f"{' / '.join(str(n) if n else 'all' for n in sizes)}, output format {' + '.join(FORMATS)}) "
+                   f"{' / '.join(str(n) if n else 'all' for n in sizes)}, output format {' + '.join(formats)}) "
                    f"and predicts {n_val} validation edits. Scoring happens on the Mac (it renders with Surge).\n\n"
                    "1. **Runtime → Change runtime type → T4 GPU** (should already be set).\n"
                    f"2. **Runtime → Run all.** About {len(sizes)} hour{'s' if len(sizes) > 1 else ''}; keep this tab open.\n"
@@ -243,7 +248,7 @@ def _notebook(data_b64: str, n_train: int, n_val: int, sizes: list[int]) -> dict
                 code(f"#@title Training data (hidden: {n_train} train + {n_val} val examples)\n"
                      f'DATA = "{data_b64}"', cellView="form"),
                 code(trainer),
-                code(f"results = run(load_data(DATA), sizes={sizes}, formats={FORMATS})\n"
+                code(f"results = run(load_data(DATA), sizes={sizes}, formats={formats})\n"
                      "try:  # Colab: download; Kaggle (run as Save Version): the file is in the version's Output tab\n"
                      "    from google.colab import files\n    files.download('predictions.json')\n"
                      "except Exception as e:\n    print('predictions.json saved in', __import__('os').getcwd())\n"
@@ -260,26 +265,37 @@ def export(out: Path) -> None:
     train, val, clash, n_old = split()
     # 0 = all. From test 4 (2026-12-01) only the full train set: the gaps between tests are too small for a
     # learning curve to say much; it is measured once, later, when the data has grown.
-    sizes = [0]
+    sizes, formats, lines = [0], FORMATS, {}
+    if REASONING_ARM:  # test 5: the examples with a usable reasoning line first; both runs train on exactly those
+        from . import reasoning
+        lines = {r["key"]: r["line"] for r in reasoning.load(reasoning.OUT / f"train_v{reasoning.VERSION}.jsonl")
+                 if r["usable"]}
+        train = [r for r in train if _key(r) in lines] + [r for r in train if _key(r) not in lines]
+        sizes, formats = [sum(_key(r) in lines for r in train)], ["units", "lines"]
     scorer = Scorer()
-    rows = lambda recs: [dict(key=_key(r), input=make_io(r, scorer, "raw")[0], raw=make_io(r, scorer, "raw")[1],
-                              units=make_io(r, scorer, "units")[1]) for r in recs]
-    data = dict(model=MODEL, system=SYSTEM, train=rows(train), val=rows(val),
+
+    def row(r):
+        inp, raw = make_io(r, scorer, "raw")
+        x = dict(key=_key(r), input=inp, raw=raw, units=make_io(r, scorer, "units")[1])
+        if _key(r) in lines:  # no "->" in the line, so the scorer can never read it as a knob change
+            x["lines"] = lines[_key(r)].replace("->", "to") + "\n\n" + x["units"]
+        return x
+    data = dict(model=MODEL, system=SYSTEM, train=[row(r) for r in train], val=[row(r) for r in val],
                 export=dict(date=time.strftime("%Y-%m-%d %H:%M"), train_runs=TRAIN_RUNS, val_runs=VAL_RUNS,
-                            main_first=MAIN_FIRST, drop_dead=DROP_DEAD))
+                            main_first=MAIN_FIRST, drop_dead=DROP_DEAD, reasoning_lines=len(lines)))
     out.mkdir(parents=True, exist_ok=True)
     blob = gzip.compress(json.dumps(data).encode())
     (out / "learn_data.json.gz").write_bytes(blob)
     (out / "split.json").write_text(json.dumps({"train": [x["key"] for x in data["train"]],
                                                 "val": [x["key"] for x in data["val"]]}, indent=0))
-    nb = _notebook(base64.b64encode(blob).decode(), len(train), len(val), sizes)
+    nb = _notebook(base64.b64encode(blob).decode(), len(train), len(val), sizes, formats)
     (out / "learn_test_colab.ipynb").write_text(json.dumps(nb, indent=1))
     tok = AutoTokenizer.from_pretrained(MODEL)
     lens = [len(tok(x["input"] + x["raw"])["input_ids"]) for x in data["train"]]
     multi = lambda recs: f"{sum(len(r['changes']) > 1 for r in recs) / max(len(recs), 1):.0%} multi-knob"
     quiet = sum(too_quiet(r["features_before"], r["features_after"]) for r in load_examples(TRAIN_RUNS))
     print(f"train {len(train)} = {n_old} from {PREV_SPLIT.parent.name} + {len(train) - n_old} new ({multi(train[n_old:])}); "
-          f"sizes {sizes}; ({clash} patches shared with val dropped, {quiet} too-quiet edits left out), "
+          f"sizes {sizes}, formats {formats}; ({clash} patches shared with val dropped, {quiet} too-quiet edits left out), "
           f"val {len(val)} ({multi(val)}) "
           f"{dict(Counter(r['_run'] for r in val))}; tokens per example median {int(np.median(lens))}, "
           f"max {max(lens)}; data {len(blob) / 1e6:.1f} MB -> {out / 'learn_test_colab.ipynb'}")

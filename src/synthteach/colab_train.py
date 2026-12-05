@@ -133,7 +133,9 @@ def run(data: dict, out_path: str = "predictions.json", sizes=SIZES, formats=FOR
 
     results = {"model": data["model"], "export": data.get("export", {}), "runs": {}}
     for fmt in formats:
-        val_io = [(x["input"], x[fmt]) for x in data["val"]]
+        # "lines" (test 5): train targets start with a sound-reasoning line; val has none, so its loss is measured
+        # on the plain edit (not comparable with the units run) and generation gets room for the line
+        val_io = [(x["input"], x.get(fmt, x["units"])) for x in data["val"]]
         val_enc = [encode(i, t) for i, t in val_io]
         max_edit = max(len(tok(t.split("\n\nExplanation:")[0])["input_ids"]) for _, t in val_io)
         for n in sizes:
@@ -143,7 +145,7 @@ def run(data: dict, out_path: str = "predictions.json", sizes=SIZES, formats=FOR
             model, steps, secs = train([(x["input"], x[fmt]) for x in sub], val_enc)
             vl = val_loss(model, val_enc)
             t0 = time.time()
-            outs = generate(model, [i for i, _ in val_io], max_edit + 40, stop=True)
+            outs = generate(model, [i for i, _ in val_io], max_edit + 40 + (160 if fmt == "lines" else 0), stop=True)
             gen = time.time() - t0
             full = generate(model, [i for i, _ in val_io[:6]], sample_tokens, stop=False)
             print(f"    val loss {vl:.3f}; train {secs:.0f} s, generate {gen:.0f} s", flush=True)
