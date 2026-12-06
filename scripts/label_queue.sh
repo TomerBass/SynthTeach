@@ -26,17 +26,40 @@ QUEUE=(  # name | the run's original arguments (resuming needs the same patch se
   "val_v2|--n-patches 1000 --edits-per-patch 6 --mix v2 --split val --audio sample"
   "train_v2|--n-patches 2000 --edits-per-patch 6 --mix v2 --split train --audio sample"
 )
-# 2026-12-07 (Tomer: "Yes, after Dec 8"): the edits for requests the panel tests found uncovered (edits.py cover /
-# unroute / volume, layers.py layer / voice) go first, once learning test 5 (Dec 8) is done; then a retrain.
+# 2026-12-07 (Tomer: "Yes, after Dec 8", then "new runs first"): from Dec 9 the edits for requests the panel tests
+# found uncovered (edits.py cover / unroute / volume, layers.py layer / voice) are labelled right after the few-shot
+# baseline, before the remaining reasoning lines (their test 5 is done by then); then a retrain.
+NEW=()
 if [[ $(date +%F) > 2026-12-08 ]]; then
-  QUEUE=(
+  NEW=(
     "train_layer|--n-patches 250 --edits-per-patch 2 --mix layer --seed 6 --split train --audio sample"
     "val_layer|--n-patches 60 --edits-per-patch 2 --mix layer --seed 6 --split val --audio sample"
     "train_cover|--n-patches 250 --edits-per-patch 4 --mix cover --seed 6 --split train --audio sample"
     "val_cover|--n-patches 60 --edits-per-patch 4 --mix cover --seed 6 --split val --audio sample"
-    $QUEUE
   )
 fi
+
+label_runs() {  # label each "name|args" run in order; returns 1 once the LLM quota is used up
+  local item name args out log start code new
+  for item in "$@"; do
+    name=${item%%|*}; args=${item#*|}; out=data/runs/$name; log=data/runs/label_$name.log
+    if pgrep -f -- "synthteach.pipeline .*--out $out\$" >/dev/null; then
+      echo "$(date '+%F %T') $name: still rendering -> skipped"; continue
+    fi
+    echo "$(date '+%F %T') $name: labelling"
+    start=$(cat $log 2>/dev/null | wc -l)  # look only at this pass's lines (the log grows across days)
+    eval $PY --refresh-text-only --out $out >> $log 2>&1  # same patch-text format in every run
+    eval $PY $args --out $out >> $log 2>&1
+    code=$?
+    new=$(tail -n +$((start + 1)) $log)
+    echo "$(date '+%F %T') $name: exit $code | $(echo $new | grep -E 'labelled [0-9]+/' | tail -1 | sed 's/^ *//')"
+    if echo $new | grep -q "quota used up -> the rest waits"; then
+      echo "$(date '+%F %T') LLM quota used up -> stopping; re-run this script tomorrow"; return 1
+    fi
+  done
+  return 0
+}
+
 # 2026-12-06 (Tomer): from Dec 9 (after learning test 5) the big-LLM baseline runs first: zero- and few-shot on a fixed
 # 100 val requests (synthteach.fewshot; one fixed model, Groq gpt-oss-120b, so the other providers stay for the lines);
 # a no-op once all 100 are answered. ~3 days of that model's quota.
@@ -45,6 +68,7 @@ if [[ $(date +%F) > 2026-12-08 ]]; then
   .venv/bin/python -u -m synthteach.fewshot run --mode both --limit 100 >> data/runs/fewshot.log 2>&1
   echo "$(date '+%F %T') few-shot baseline: exit $? | $(grep -E '^(zero|few): ' data/runs/fewshot.log | tail -2 | tr '\n' ' ')"
 fi
+label_runs "${NEW[@]}" || exit 0
 # 2026-12-05 (Tomer: "prioritize it"): the sound-reasoning lines (synthteach.reasoning) get the day's quota first;
 # 2026-12-05 (Tomer: "run all"): every train example (resumes; a no-op once done). Exit 3 = quota used up.
 echo "$(date '+%F %T') reasoning lines: labelling"
@@ -54,19 +78,4 @@ echo "$(date '+%F %T') reasoning lines: exit $code | $(grep -E 'reasoning lines 
 if [ $code -eq 3 ]; then
   echo "$(date '+%F %T') LLM quota used up -> stopping; re-run this script tomorrow"; exit 0
 fi
-for item in $QUEUE; do
-  name=${item%%|*}; args=${item#*|}; out=data/runs/$name; log=data/runs/label_$name.log
-  if pgrep -f -- "synthteach.pipeline .*--out $out\$" >/dev/null; then
-    echo "$(date '+%F %T') $name: still rendering -> skipped"; continue
-  fi
-  echo "$(date '+%F %T') $name: labelling"
-  start=$(cat $log 2>/dev/null | wc -l)  # look only at this pass's lines (the log grows across days)
-  eval $PY --refresh-text-only --out $out >> $log 2>&1  # same patch-text format in every run
-  eval $PY $args --out $out >> $log 2>&1
-  code=$?
-  new=$(tail -n +$((start + 1)) $log)
-  echo "$(date '+%F %T') $name: exit $code | $(echo $new | grep -E 'labelled [0-9]+/' | tail -1 | sed 's/^ *//')"
-  if echo $new | grep -q "quota used up -> the rest waits"; then
-    echo "$(date '+%F %T') LLM quota used up -> stopping; re-run this script tomorrow"; break
-  fi
-done
+label_runs "${QUEUE[@]}"
