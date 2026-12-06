@@ -3,7 +3,9 @@ embeds this file into the Colab notebook as is.
 
 For each target format (raw internal values / display units) and each train-subset size, LoRA-tune the model
 on the exported examples, measure the validation loss, and generate the validation edits. Writes
-predictions.json, scored locally with Surge renders by `learn_test score`.
+predictions.json, scored locally with Surge renders by `learn_test score`. Each run also saves its LoRA adapter
+(adapters/<run>/ next to predictions.json: peft's adapter files + synthteach.json with the system prompt and format),
+so a trained model can be used without training again.
 
 Also runs as a script on any CUDA machine:  python colab_train.py learn_data.json.gz
 """
@@ -11,6 +13,7 @@ import base64
 import gzip
 import json
 import math
+import os
 import random
 import sys
 import time
@@ -131,6 +134,13 @@ def run(data: dict, out_path: str = "predictions.json", sizes=SIZES, formats=FOR
                 print(f"    step {s + 1}/{steps}  loss {avg:.3f}  ({time.time() - t0:.0f} s)", flush=True)
         return model, steps, time.time() - t0
 
+    def save_adapter(model, path, fmt, max_new_tokens):
+        model.save_pretrained(path)
+        with open(os.path.join(path, "synthteach.json"), "w") as f:
+            json.dump(dict(model=data["model"], format=fmt, system=data["system"], max_new_tokens=max_new_tokens,
+                           do_sample=False, stop="Explanation", export=data.get("export", {})), f, indent=1)
+        print(f"    adapter -> {path}", flush=True)
+
     results = {"model": data["model"], "export": data.get("export", {}), "runs": {}}
     for fmt in formats:
         # "lines" (test 5): train targets start with a sound-reasoning line; val has none, so its loss is measured
@@ -145,7 +155,8 @@ def run(data: dict, out_path: str = "predictions.json", sizes=SIZES, formats=FOR
             model, steps, secs = train([(x["input"], x[fmt]) for x in sub], val_enc)
             vl = val_loss(model, val_enc)
             t0 = time.time()
-            outs = generate(model, [i for i, _ in val_io], max_edit + 40 + (160 if fmt == "lines" else 0), stop=True)
+            max_new = max_edit + 40 + (160 if fmt == "lines" else 0)  # the line needs room before the edit
+            outs = generate(model, [i for i, _ in val_io], max_new, stop=True)
             gen = time.time() - t0
             full = generate(model, [i for i, _ in val_io[:6]], sample_tokens, stop=False)
             print(f"    val loss {vl:.3f}; train {secs:.0f} s, generate {gen:.0f} s", flush=True)
@@ -155,6 +166,8 @@ def run(data: dict, out_path: str = "predictions.json", sizes=SIZES, formats=FOR
                                          samples={x["key"]: o for x, o in zip(data["val"][:6], full)})
             with open(out_path, "w") as f:
                 json.dump(results, f)
+            slug = name.replace(" ", "_").replace("=", "_")  # "lora units n=659" -> lora_units_n_659
+            save_adapter(model, os.path.join(os.path.dirname(out_path) or ".", "adapters", slug), fmt, max_new)
             base = model.unload()  # remove the LoRA layers: the next run starts from the clean base model
             del model
             torch.cuda.empty_cache()
