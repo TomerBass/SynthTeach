@@ -26,6 +26,17 @@ QUEUE=(  # name | the run's original arguments (resuming needs the same patch se
   "val_v2|--n-patches 1000 --edits-per-patch 6 --mix v2 --split val --audio sample"
   "train_v2|--n-patches 2000 --edits-per-patch 6 --mix v2 --split train --audio sample"
 )
+# 2026-12-07 (Tomer: "Yes, after Dec 8"): the edits for requests the panel tests found uncovered (edits.py cover /
+# unroute / volume, layers.py layer / voice) go first, once learning test 5 (Dec 8) is done; then a retrain.
+if [[ $(date +%F) > 2026-12-08 ]]; then
+  QUEUE=(
+    "train_layer|--n-patches 250 --edits-per-patch 2 --mix layer --seed 6 --split train --audio sample"
+    "val_layer|--n-patches 60 --edits-per-patch 2 --mix layer --seed 6 --split val --audio sample"
+    "train_cover|--n-patches 250 --edits-per-patch 4 --mix cover --seed 6 --split train --audio sample"
+    "val_cover|--n-patches 60 --edits-per-patch 4 --mix cover --seed 6 --split val --audio sample"
+    $QUEUE
+  )
+fi
 # 2026-12-06 (Tomer): from Dec 9 (after learning test 5) the big-LLM baseline runs first: zero- and few-shot on a fixed
 # 100 val requests (synthteach.fewshot; one fixed model, Groq gpt-oss-120b, so the other providers stay for the lines);
 # a no-op once all 100 are answered. ~3 days of that model's quota.
