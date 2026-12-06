@@ -8,6 +8,9 @@ A big LLM writes the line from the request alone (never the edit or the audio), 
 (decompose.CHANGES ids). A line is used for training only if those changes agree with what the edit measurably did
 (decompose.check, the data rule), so the model never learns to say one thing and do another ("rubbery" means 4
 different things in the data), and only if its Means does not reuse the request's words.
+Recipe examples are the exception (2026-12-06, Tomer): they are kept on their recipe words without the sound check
+(2026-12-02; our features miss chorus, drift, keytrack, slow LFOs), so a third of them fail it and no line could agree.
+Their line is used unless the audio clearly went the opposite way on a quality it names as main.
 
 Version 1 (2026-12-05 pilot.jsonl: one free SOUND sentence) was too vague (Tomer: "undefined in, undefined out");
 version 2 asks for Means + Parts in Surge terms.
@@ -137,11 +140,20 @@ def judge(rec: dict, means: str, parts: str, changes_text: str) -> dict:
     mine = {p.id for p in b.parts if p.weight == "main"}
     reused = reused_words(rec["request"], means)
     agree = verdict == "match"
-    return dict(key=_key(rec), version=VERSION, request=rec["request"], category=rec["category"],
-                style=rec.get("style", ""), source=rec["source"], means=means, parts_text=parts,
-                line=f"Means: {means}\nParts: {parts}", parts=[[p.id, p.weight, s] for p, s, _ in rows],
-                verdict=verdict, agree=agree, reused=reused, usable=agree and not reused,
-                same_main_as_checker=mine == checker, checker_main=sorted(checker), edit=rec["edit_human"])
+    out = dict(key=_key(rec), version=VERSION, request=rec["request"], category=rec["category"],
+               style=rec.get("style", ""), source=rec["source"], means=means, parts_text=parts,
+               line=f"Means: {means}\nParts: {parts}", parts=[[p.id, p.weight, s] for p, s, _ in rows],
+               verdict=verdict, agree=agree, reused=reused,
+               same_main_as_checker=mine == checker, checker_main=sorted(checker), edit=rec["edit_human"])
+    out["usable"] = usable(out)
+    return out
+
+
+def usable(r: dict) -> bool:
+    """Train on this line: agrees with the edit (recipe: no main quality went the opposite way), no reused words."""
+    opposite = any(w == "main" and st == "opposite" for _, w, st in r["parts"])
+    ok = r["agree"] or (r["source"] == "recipe" and not opposite)
+    return ok and not r["reused"]
 
 
 # Order of the `all` run (2026-12-06, Tomer): lines first where the chain should help most -- tutorial recipe steps
@@ -216,11 +228,11 @@ def run(recs: list[dict], out_file: Path, llm) -> tuple[int, bool]:
 
 
 def load(out_file: Path) -> list[dict]:
-    """The saved lines, with reuse re-checked against the current word lists (no LLM call)."""
+    """The saved lines, with reuse and usable re-checked against the current rules (no LLM call)."""
     rows = [json.loads(l) for l in out_file.open()] if out_file.exists() else []
     for r in rows:
         r["reused"] = reused_words(r["request"], r["means"])
-        r["usable"] = r["agree"] and not r["reused"]
+        r["usable"] = usable(r)
     return rows
 
 
