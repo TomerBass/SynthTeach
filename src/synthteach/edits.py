@@ -13,6 +13,10 @@ Sources:
             together, so the edit is several coordinated knobs with real values (not one knob, not a guess).
             The "drive" mix adds the waveshaper (Surge's drive stage: type + drive), on, off or another type.
     recipe  a sound-design step from a tutorial (recipes.py, --mix recipe; made by the pipeline, not make_edits)
+    cover   one knob that is common in presets but that no train example had changed by 2026-12-06 (COVER_KNOBS)
+    unroute remove modulation: the amount of every routed LFO (or of one) to 0 (--mix cover)
+    volume  amp level up or down 3 / 6 / 9 dB: a plain volume change, kept on loudness alone (--mix cover)
+    layer / voice  a note joining after a delay, or Poly <-> Mono (layers.py, --mix layer; made by the pipeline)
 v3 (default for new runs, 2026-11-23) adds ~235 knobs (Knob.extra): each oscillator type's shape settings, FM and
 ring mod, low cut / filter feedback / balance / pre-filter gain, noise color, character, stereo width, envelope
 curves and modes, LFO envelopes / deform / phase / polarity and the scene LFOs; and blocks osc, fm, filter_extra,
@@ -113,12 +117,14 @@ def editable_knobs(st: PatchState, extra: bool = False) -> list[str]:
 
 
 def random_edit(st: PatchState, rng: random.Random, amount: str | None = None,
-                direction: str | None = None, extra: bool = False) -> Edit | None:
-    """One knob, moved by a fraction of its range. Returns None if nothing is editable."""
-    params = editable_knobs(st, extra)
+                direction: str | None = None, extra: bool = False, only: list[str] | None = None) -> Edit | None:
+    """One knob, moved by a fraction of its range. Returns None if nothing is editable.
+    `only`: pick among these knobs (the active ones, equally likely) instead of the editable ones."""
+    params = [p for p in only if st.active.get(p)] if only is not None else editable_knobs(st, extra)
     if not params:
         return None
-    weights = [FAMILY_WEIGHTS[KNOBS[p].family] * KNOBS[p].weight for p in params]
+    weights = ([1.0] * len(params) if only is not None
+               else [FAMILY_WEIGHTS[KNOBS[p].family] * KNOBS[p].weight for p in params])
     for _ in range(20):
         p = rng.choices(params, weights)[0]
         k = KNOBS[p]
@@ -244,6 +250,43 @@ def lfo_edit(st: PatchState, rng: random.Random) -> Edit | None:
     changes.append(Change(mod_knob(17 + i, tgt), 0.0, round(depth_fn(rng), 3)))
     # the routing depth is the main change: list it first
     return Edit(tuple(changes[-1:] + changes[:-1]), "lfo", "modulation", "add")
+
+
+# ---------------------------------------------------------------- coverage (2026-12-06, --mix cover)
+# Knobs active in >= 10% of 400 sampled presets that no train example of learning test 5 changes (Tomer's panel tests
+# found the gaps): every voice LFO's envelope / deform / phase (LFO 2, 3, 4 and 6 had none; the numbers are
+# arbitrary, so all six), filter keytrack, osc 2 / 3 octave, noise color, osc 3's Classic width / sync and the global
+# EQ's first band. Left out: amp level (plain volume) and osc 1 pitch (a transposition: layer edits change pitch).
+COVER_KNOBS = ([f"a_lfo{i}_{p}" for i in range(6) for p in LFO_ENV + ("deform", "phase")]
+               + ["a_filter1_keytrack", "a_filter2_keytrack", "a_osc2_octave", "a_osc3_octave", "a_noisecol",
+                  "a_osc3_classic_width2", "a_osc3_classic_sync", "fx_g2_eq_gain1"])
+
+
+def cover_edit(st: PatchState, rng: random.Random) -> Edit | None:
+    e = random_edit(st, rng, only=COVER_KNOBS)
+    return replace(e, source="cover") if e else None
+
+
+def unroute_edit(st: PatchState, rng: random.Random) -> Edit | None:
+    """Remove modulation ("make the LFOs disappear"): the amount of every routed LFO to 0, or of one of them.
+    The other way (adding an LFO) is lfo_edit."""
+    used = [i for i in range(12) if st.lfo_routes(i) and st.v(f"a_lfo{i}_magnitude") > 0.05]
+    if not used:
+        return None
+    pick = used if len(used) == 1 or rng.random() < 0.5 else [rng.choice(used)]
+    changes = tuple(Change(f"a_lfo{i}_magnitude", st.v(f"a_lfo{i}_magnitude"), 0.0) for i in pick)
+    return Edit(changes, "unroute", "modulation", "remove")
+
+
+def volume_edit(st: PatchState, rng: random.Random) -> Edit:
+    """Louder or quieter (2026-12-07: "make it louder" had no plain volume edit to learn from; level-only edits
+    are dropped elsewhere). At most +6 dB on the amp, so louder never means clipping."""
+    old = st.v("a_vca_level")
+    step = rng.choice((3.0, 6.0, 9.0))
+    new = old + step * rng.choice((1, -1))
+    if new > 6.0:
+        new = old - step
+    return Edit((Change("a_vca_level", old, new),), "volume", "level", {3.0: "small", 6.0: "medium"}.get(step, "large"))
 
 
 # ---------------------------------------------------------------- module transplant
@@ -620,9 +663,11 @@ MIXES: dict[str, dict[str, float]] = {
     # 2026-11-26: oscillator type (to Classic / Sine / Modern) and filter type switches, as transplants (+15% random)
     "types": {"types": 0.85},
     "v4": {"transplant": 0.65, "pair": 0.1, "lfo": 0.05},   # v3 + the type switches among the transplant blocks
+    # 2026-12-06: knobs no train example had changed, and removing modulation (Tomer's panel tests)
+    "cover": {"cover": 0.5, "unroute": 0.2, "volume": 0.1},
 }
 # Per-mix options: `extra` lets random / pair / transplant edits use the v3 knobs; `kinds` = transplant blocks.
-MIX_OPTIONS: dict[str, dict] = {"v3": {"extra": True, "kinds": ALL_KINDS},
+MIX_OPTIONS: dict[str, dict] = {"v3": {"extra": True, "kinds": ALL_KINDS}, "cover": {"extra": True},
                                 "v4": {"extra": True, "kinds": ALL_KINDS + TYPE_KINDS}}
 
 
@@ -639,7 +684,10 @@ def make_edits(st: PatchState, pool: list[PatchState], rng: random.Random, n: in
               "transplant": (lambda: bool(pool), lambda: transplant_edit(st, pool, rng, stats=block_stats,
                                                                          kinds=kinds, extra=extra)),
               "drive": (lambda: bool(pool), lambda: transplant_edit(st, pool, rng, module=("drive", "fx_distortion"))),
-              "types": (lambda: bool(pool), lambda: transplant_edit(st, pool, rng, module=TYPE_KINDS))}
+              "types": (lambda: bool(pool), lambda: transplant_edit(st, pool, rng, module=TYPE_KINDS)),
+              "cover": (lambda: True, lambda: cover_edit(st, rng)),
+              "unroute": (lambda: True, lambda: unroute_edit(st, rng)),
+              "volume": (lambda: True, lambda: volume_edit(st, rng))}
     edits: list[Edit] = []
     seen: set[tuple] = set()
     for _ in range(n * 10):

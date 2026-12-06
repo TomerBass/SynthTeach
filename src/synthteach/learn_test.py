@@ -41,7 +41,7 @@ import numpy as np
 from .baselines import RANGES_FILE, Keyword, gold, load_ranges
 from .evaluate import METRICS, RUNS, Scorer, main_change, parse_edit_text, summarize
 from .features import too_quiet
-from .knobs import KNOBS
+from .knobs import KNOBS, internal_name, model_name
 from .text import edit_to_text, patch_to_text
 
 OUT = Path("data/learn_test")
@@ -78,6 +78,10 @@ DROP_DEAD = True
 # train order): "units" (edit + explanation, as before) and "lines" (the line "Means: ... / Parts: ...", then the
 # same edit + explanation). Same val; scored the same way (parse_units skips the line).
 REASONING_ARM = True
+# 2026-12-06: targets name LFO settings by the numbers the patch text shows (lfo1_rate = LFO 1; knobs.model_name)
+# instead of the XML's 0-based a_lfo0_rate. Off until learning test 5 (Dec 8) is exported, so it runs on the same
+# data as its Dec 6 preview; parse_units reads both forms either way.
+MODEL_LFO_NAMES = False
 MODEL = "Qwen/Qwen2.5-1.5B-Instruct"
 SYSTEM = ("You edit Surge XT synth patches. Given a request and the current patch, reply with the knob changes, "
           "one per line as 'param: old -> new', then 'Explanation:' and two sentences on what changed and what "
@@ -105,8 +109,9 @@ def load_examples(runs: list[str]) -> list[dict]:
 
 
 def edit_units(changes: list[dict]) -> str:
-    return "\n".join(f"{c['param']}: {KNOBS[c['param']].fmt(c['old'])} -> {KNOBS[c['param']].fmt(c['new'])}"
-                     for c in changes)
+    name = model_name if MODEL_LFO_NAMES else (lambda p: p)
+    return "\n".join(f"{name(c['param'])}: {KNOBS[c['param']].fmt(c['old'])} -> {KNOBS[c['param']].fmt(c['new'])}"
+                      for c in changes)
 
 
 @lru_cache(maxsize=1)
@@ -158,7 +163,7 @@ def _canon(s: str) -> float | None:
 @lru_cache(maxsize=None)
 def _grid(p: str) -> tuple[np.ndarray, list[str]]:
     k = KNOBS[p]
-    vals = np.arange(int(k.lo), int(k.hi) + 1, dtype=float) if k.is_int else np.linspace(k.lo, k.hi, 4001)
+    vals = np.arange(int(k.lo), int(k.max_valid) + 1, dtype=float) if k.is_int else np.linspace(k.lo, k.hi, 4001)
     return vals, [k.fmt(v) for v in vals]
 
 
@@ -188,7 +193,7 @@ _UNIT_LINE = re.compile(r"^\s*(?:[-*]\s*)?`?([a-z][a-z0-9_]*)`?\s*:\s*(.+?)\s*->
 def parse_units(text: str) -> list[tuple[str, float]]:
     out = []
     for m in _UNIT_LINE.finditer(text.split("Explanation:")[0]):
-        p = m.group(1)
+        p = internal_name(m.group(1))  # lfo1_rate -> a_lfo0_rate; XML names pass through
         if p not in KNOBS:
             out.append((p, 0.0))  # unknown knob: validate() rejects it, as for raw outputs
             continue

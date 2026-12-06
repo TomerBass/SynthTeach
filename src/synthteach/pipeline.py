@@ -22,6 +22,9 @@ mixes existed are "v1").
 request is written from the step's own words (its goal, or its style name); kept = clearly audible, for reverb /
 delay / unison steps the expected feature moved, and the request does not ask for the opposite of what an asked
 feature did (no full feature match needed: style words have no feature). Train / val only.
+--mix layer (2026-12-07, layers.py): a second note joining after a delay, and voice mode Poly <-> Mono (rendered on a
+two-note chord). Labelled like recipe steps, from the edit's intent; kept = its own audio check passed (features
+can't tell "a note joins later" or "two notes at once"), then dropped only if the request asks for the opposite.
 """
 from __future__ import annotations
 
@@ -37,6 +40,7 @@ from pathlib import Path
 import soundfile as sf
 
 from . import llm as L
+from . import layers as LY
 from . import recipes as R
 from .catalog import PatchEntry, list_patches
 from .patch_table import canonical_patch, load_state
@@ -171,6 +175,11 @@ def label(rec: dict, writer, seed: int, out: Path | None = None) -> None:
                                                   rec["recipe_expect_text"])
         recipe = L.recipe_line(rec["recipe_goal"], rec["recipe_expect_text"], rec.get("foundation", []))
         hint_arm, hints = False, []
+    elif rec.get("source") in INTENT_SOURCES:  # layer / voice edits: written from what the edit is for
+        style, style_text, ask = L.recipe_request(random.Random(f"{seed}-{rec['id']}-recipe"), "",
+                                                  rec["intent_expect_text"])
+        recipe = L.intent_line(rec["intent_goal"])
+        hint_arm, hints = False, []
     prompt = L.build_prompt(rec["patch_text"], rec["edit_human"], rec["effect_words"], style,
                             ratings=rec.get("ratings", "not measured"), examples_seed=f"{seed}-{rec['id']}-examples",
                             hints=hints, ask=ask, recipe=recipe, style_text=style_text)
@@ -190,7 +199,7 @@ def label(rec: dict, writer, seed: int, out: Path | None = None) -> None:
     verdict, rows, _ = check(b, rec["delta"], rec["thresholds"], rule=DATA_RULE)
     rec.update(check=verdict, check_model=writer.name, uncovered=b.uncovered, unchecked=bool(b.uncovered),
                check_parts=[dict(id=pt.id, weight=pt.weight, status=st, ratio=round(x, 2)) for pt, st, x in rows])
-    if rec.get("source") == "recipe":  # labelled by the recipe's words, see recipe_verdict
+    if rec.get("source") in ("recipe",) + INTENT_SOURCES:  # labelled by the recipe's / edit's words: recipe_verdict
         ok, why = recipe_verdict(rec, rows)
         rec.update(kept=ok, drop_reason=why, unchecked=verdict != "match")
         return
@@ -200,6 +209,9 @@ def label(rec: dict, writer, seed: int, out: Path | None = None) -> None:
         rec.update(kept=False, drop_reason="two_effect_one_asked")
     elif rec["banned_used"]:
         rec.update(kept=False, drop_reason="banned_words")
+
+
+INTENT_SOURCES = ("layer", "voice")  # layers.py: kept by their own audio check (rec["intent_check"])
 
 
 def recipe_verdict(rec: dict, rows) -> tuple[bool, str]:
@@ -241,7 +253,7 @@ def recheck(out: Path) -> None:
         verdict, rows, _ = check(b, rec["delta"], rec["thresholds"], rule=DATA_RULE)
         rec.update(check=verdict, check_model=writer.name, uncovered=b.uncovered, unchecked=bool(b.uncovered),
                    check_parts=[dict(id=pt.id, weight=pt.weight, status=st, ratio=round(x, 2)) for pt, st, x in rows])
-        if rec.get("source") == "recipe":
+        if rec.get("source") in ("recipe",) + INTENT_SOURCES:
             ok, why = recipe_verdict(rec, rows)
             rec.update(kept=ok, drop_reason=why, unchecked=verdict != "match")
             continue
@@ -277,6 +289,8 @@ def remeasure(out: Path, research: bool = True, keep_research: bool = False,
     import hashlib
     import time
     from .fxp import SurgePatch
+    if (out / "edit_mix.txt").exists() and (out / "edit_mix.txt").read_text().strip() == "layer":
+        raise SystemExit("--mix layer runs are kept by their own audio checks (layers.py), not by these features")
     r = SurgeRenderer()
     cfg = r.config
     records = [json.loads(l) for l in (out / "examples.jsonl").open()]
@@ -445,9 +459,13 @@ def run(args: argparse.Namespace) -> None:
         rcounts = R.fit_counts(rmoves, [(st, c) for st, c in states if not st.uses_scene_b])
         print(f"edit mix: recipe ({len(rmoves)} tutorial steps; {sum(1 for v in rcounts.values() if v)} fit "
               f"sample patches)")
+    elif mix == "layer":
+        mix_file.write_text(mix + "\n")
+        print("edit mix: layer (a note joining after a delay; voice mode Poly <-> Mono on a chord render)")
     else:
         mix_file.write_text(mix + "\n")
         print(f"edit mix: {mix} {MIXES[mix]} (rest: random single knobs)")
+    chord_r = None  # a second Surge instance for the chord renders of voice edits, made when first needed
     llm_out = False  # set once all LLM providers hit their daily quota
 
     def do_label(rec: dict) -> None:
@@ -515,45 +533,59 @@ def run(args: argparse.Namespace) -> None:
         prng = random.Random(f"{args.seed}-{entry.id}")
         pool = build_pool(r, entry, args.pool_size, prng)
         new = []
+        chord_before = None
         if mix == "recipe":
             redits = R.recipe_edits(st, canon, rmoves, rcounts, prng, args.edits_per_patch)
             todo_edits = [(x.edit, x) for x in redits]
+        elif mix == "layer":
+            todo_edits = [(x.edit, x) for x in LY.intent_edits(st, canon, prng, args.edits_per_patch)]
         else:
             todo_edits = [(e, None) for e in make_edits(st, pool, prng, args.edits_per_patch, moves, ranges, mix=mix,
                                                          block_stats=block_stats)]
         for j, (edit, rx) in enumerate(todo_edits):
             ex_id = f"{entry.id}_{j:02d}"
+            intent = isinstance(rx, LY.IntentEdit)
+            vol = edit.source == "volume"  # a plain volume change: loudness is the point, so it is never enlarged
+            rr, b0, fb = r, before, f0  # renderer, "before" audio and its features for this edit
+            if intent and rx.chord:
+                chord_r = chord_r or SurgeRenderer(config=LY.CHORD)
+                chord_before = chord_before if chord_before is not None else chord_r.render(canon)
+                rr, b0, fb = chord_r, chord_before, features(chord_before, chord_r.config)
             # Too weak to hear clearly? Same knobs and direction, bigger step (x2, then x4). Not recipe steps:
             # their amounts are the tutorial's.
-            for factor in ((1,) if rx else (1, 2, 2)):
+            for factor in ((1,) if rx or vol else (1, 2, 2)):
                 cand = edit.scaled(factor, ranges)
                 if factor > 1 and cand.changes == edit.changes:  # already at the knob limit
                     break
                 edit = cand
                 edited = edit.apply(canon).with_name(f"{canon.name} edit {j}")
-                after = r.render(edited)
-                f1 = features(after, cfg)
-                d = guard_artifacts(delta(f0, f1), st, edit.changes)
+                after = rr.render(edited)
+                f1 = features(after, rr.config)
+                d = guard_artifacts(delta(fb, f1), st, edit.changes)
                 if strength(d, thr) >= MIN_STRENGTH:
                     break
             heard = audible(d, thr)
             strong = strength(d, thr) >= MIN_STRENGTH
+            if intent:
+                rx.check_audio(b0, after, rr.config.sample_rate, repeat_db)
             gate_ok = rx.gate_ok(d, thr) if rx else True
-            quiet = too_quiet(f0, f1)
+            quiet = too_quiet(fb, f1)
             targets = {t for c in edit.changes for t in KNOBS[c.param].targets}
             has_audio = args.audio == "all" or (
                 args.audio == "sample" and int(hashlib.sha1(ex_id.encode()).hexdigest(), 16) % 1000 < args.audio_sample * 1000)
-            timbre_db = change_db(before, before + level_matched_residual(before, after, cfg.sample_rate))
+            timbre_db = change_db(b0, b0 + level_matched_residual(b0, after, cfg.sample_rate))
             if has_audio:
                 _wav(out / "audio" / f"{ex_id}_after.wav", after, cfg.sample_rate)
-                write_listening_aids(out / "audio", ex_id, before, after, cfg.sample_rate)
+                if b0 is not before:  # chord render: its own "before"
+                    _wav(out / "audio" / f"{ex_id}_before.wav", b0, cfg.sample_rate)
+                write_listening_aids(out / "audio", ex_id, b0, after, cfg.sample_rate)
             edited.save(out / "audio" / f"{ex_id}_after.fxp")
 
             rec = dict(id=ex_id, patch_id=entry.id, patch=entry.name, patch_path=entry.rel,
                        category=entry.category, author=entry.author, split=entry.split, **edit.to_dict(),
                        edit_text=edit_to_text(edit.as_tuples()), edit_human=edit_to_human(edit.as_tuples()),
-                       features_before=f0, features_after=f1, delta=d, noise=noise, thresholds=thr, audible=heard,
-                       change_db=change_db(before, after), timbre_db=timbre_db, repeat_db=repeat_db, audio=has_audio,
+                       features_before=fb, features_after=f1, delta=d, noise=noise, thresholds=thr, audible=heard,
+                       change_db=change_db(b0, after), timbre_db=timbre_db, repeat_db=repeat_db, audio=has_audio,
                        target_features=sorted(targets), target_moved=bool(targets & set(heard)),
                        effect=describe(d, thr), effect_words=describe(d, thr, numbers=False, max_items=6),
                        strength=strength(d, thr), kept=strong and heard != ["loudness"] and gate_ok and not quiet,
@@ -561,7 +593,14 @@ def run(args: argparse.Namespace) -> None:
                                     else "too_quiet" if quiet else "too_weak" if not strong
                                     else "recipe_gate" if not gate_ok else ""),
                        patch_text=patch_struct, patch_text_flat=patch_flat)
-            if rx:  # what the tutorial step means (the request is written from it), and what was added first
+            if vol:  # kept when the loudness change is clearly heard (2x its threshold), whatever else moved
+                ok = abs(d.get("loudness", 0.0)) >= 2 * thr["loudness"] and not quiet
+                rec.update(kept=ok, drop_reason="" if ok else "too_quiet" if quiet else "too_weak")
+            if intent:  # kept by its own audio check, whatever the features say
+                rec.update(kept=gate_ok and not quiet, drop_reason="too_quiet" if quiet else "" if gate_ok
+                           else "intent_check", intent_goal=rx.goal, intent_expect_text=rx.expect_text,
+                           intent_info=rx.info, intent_check=rx.check, chord=rx.chord)
+            if rx and not intent:  # what the tutorial step means (the request is written from it), and what was added first
                 mv = rx.move
                 rec.update(recipe_goal=mv["goal"], recipe_style=mv.get("style") or "",
                            recipe_expect_text=mv["expect_text"], recipe_expect=mv.get("expect") or {},
@@ -577,6 +616,7 @@ def run(args: argparse.Namespace) -> None:
             new.append(rec)
             mark = "keep" if rec["kept"] else "wait" if rec["drop_reason"] == "llm_quota" else "drop"
             src = (f"move{edit.move + 1}" if edit.source == "move" else
+                   f"{edit.source}:{rec['intent_check']}" if intent else
                    f"tx:{edit.module}" if edit.source == "transplant" else
                    f"rcp:{edit.recipe}" if edit.source == "recipe" else edit.source)
             why = rec["drop_reason"] or ""
@@ -675,7 +715,7 @@ def write_listening_page(out: Path, records: list[dict]) -> None:
             badge += f" ← {r['partner']}"
         rows.append(f"""<tr class="{'keep' if r['kept'] or r.get('drop_reason') == 'llm_quota' else 'drop'} src-{r['source']}">
 <td><span class="badge {r['source']}">{e(badge)}</span><br><b>{e(r['patch'])}</b><br><small>{e(r['category'])} · {e(r['family'])} · {e(r['amount'])}{f" · enlarged ×{r['scale']:g}" if r.get('scale', 1) > 1 else ""}<br>strength ×{r.get('strength', 0):.1f}</small></td>
-<td><span class="lbl">before</span><audio controls preload="none" src="audio/{r['patch_id']}_before.wav"></audio><br>
+<td><span class="lbl">before</span><audio controls preload="none" src="audio/{r['id'] if r.get('chord') else r['patch_id']}_before.wav"></audio><br>
     <span class="lbl">after</span><audio controls preload="none" src="audio/{r['id']}_after.wav"></audio><br>
     <span class="lbl">A→B</span><audio controls preload="none" src="audio/{r['id']}_ab.wav"></audio><br>
     <span class="lbl">diff</span><audio controls preload="none" src="audio/{r['id']}_diff.wav"></audio><br>
@@ -715,7 +755,7 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--split", default="train", choices=["train", "val", "test"])
     ap.add_argument("--patches", nargs="*", help="explicit patch paths relative to the Surge folder")
     ap.add_argument("--pool-size", type=int, default=30, help="candidate partners for preset-pair/transplant edits")
-    ap.add_argument("--mix", choices=sorted(MIXES) + ["recipe"], default=None,
+    ap.add_argument("--mix", choices=sorted(MIXES) + ["recipe", "layer"], default=None,
                     help="edit sources (edits.MIXES, or recipe: recipes.py); default v3 for a new run, the stored mix "
                          "when resuming")
     ap.add_argument("--no-llm", action="store_true", help="render and measure only; kept edits wait for a later run with an LLM (drop_reason llm_quota)")

@@ -98,6 +98,7 @@ FMT = {
     "eq_gain": lambda v: f"{v:+.1f} dB",
     "osc_type": lambda v: _pick(OSC_TYPES, v),
     "mute": lambda v: "muted" if v >= 0.5 else "on",
+    "play_mode": lambda v: PLAY_MODES[int(v)] if 0 <= int(v) < len(PLAY_MODES) else f"mode {int(v)}",
     "fx_type": lambda v: FX_TYPES.get(int(round(v)), "empty" if round(v) == 0 else f"type {int(round(v))}"),
     "filter_type": lambda v: _pick(FILTER_TYPES, v),
 }
@@ -163,6 +164,30 @@ def mod_knob(source: int, target: str) -> str:
     return f"mod_{LFO_SOURCES[source][0]}_{target[2:]}"
 
 
+# The XML numbers LFO settings from 0 (a_lfo0_rate = LFO 1; a_lfo6_rate = Scene LFO 1), while the patch text and the
+# routing knobs number them from 1 (mod_lfo1_... = LFO 1). Text the model reads and writes uses lfo1_rate /
+# slfo1_rate, the same numbers it sees (2026-12-06: with a_lfo0_* names the trained model edited the LFO next to
+# the routed one in 25 of 32 val answers). These map between the two.
+_XML_LFO = re.compile(r"^a_lfo(\d+)_(\w+)$")
+_MODEL_LFO = re.compile(r"^(s?)lfo(\d+)_(\w+)$")
+
+
+def model_name(p: str) -> str:
+    m = _XML_LFO.match(p)
+    if not m:
+        return p
+    i = int(m.group(1))
+    return f"lfo{i + 1}_{m.group(2)}" if i < 6 else f"slfo{i - 5}_{m.group(2)}"
+
+
+def internal_name(name: str) -> str:
+    m = _MODEL_LFO.match(name)
+    if not m:
+        return name
+    i = int(m.group(2)) - 1 + (6 if m.group(1) else 0)
+    return f"a_lfo{i}_{m.group(3)}"
+
+
 # ---------------------------------------------------------------- knob spec
 @dataclass(frozen=True)
 class Knob:
@@ -179,6 +204,11 @@ class Knob:
     route: tuple[int, str] | None = None  # modulation-depth knob: (source id, target param)
     extra: bool = False  # added 2026-11-23 (v3 edit mix): used by random/pair/transplant edits only when asked
     weight: float = 1.0  # relative chance in random edits (fine-detail knobs lower)
+    valid_hi: float | None = None  # an edit may set up to this (> hi); random edits stay within lo..hi
+
+    @property
+    def max_valid(self) -> float:
+        return self.hi if self.valid_hi is None else self.valid_hi
 
     @property
     def xml_params(self) -> tuple[str, ...]:
@@ -235,9 +265,9 @@ def _build_knobs() -> dict[str, Knob]:
             Knob(f"a_lfo{i}_magnitude", f"LFO {i + 1} amount", "modulation", 0, 1, "pct", targets=("movement", "tremolo", "beating")),
         ]
     k += [Knob("a_vca_level", "Amp level", "level", -48, 48, "db", editable=False)]
-    for i in range(6):  # shape of LFOs that are routed somewhere (Sine .. Sample & Hold only)
+    for i in range(6):  # shape of LFOs that are routed somewhere (Sine .. Sample & Hold; Envelope: layers.py)
         k.append(Knob(f"a_lfo{i}_shape", f"LFO {i + 1} shape", "modulation", 0, 5, "lfo_shape", is_int=True,
-                      targets=("movement", "tremolo", "vibrato")))
+                      targets=("movement", "tremolo", "vibrato"), valid_hi=6))
     for src, (key, lab) in LFO_SOURCES.items():
         for tgt, (tlab, unit, lo, hi, feats) in MOD_TARGETS.items():
             k.append(Knob(mod_knob(src, tgt), f"{lab} → {tlab} depth", "modulation", lo, hi, unit,
@@ -461,12 +491,15 @@ def _type_knobs() -> list[Knob]:
 
 def _foundation_knobs() -> list[Knob]:
     """Switches that recipe edits (recipes.py) flip when a patch lacks what a recipe step needs: unmute oscillator
-    2 / 3 or the noise, or put an effect into an empty insert slot. Never active and not editable, like the types:
-    other edit sources never pick them and the patch texts of earlier runs stay as they were."""
+    2 / 3 or the noise, or put an effect into an empty insert slot; and the voice mode (Poly / Mono), which voice
+    edits switch (layers.py). Never active and not editable, like the types: other edit sources never pick them and
+    the patch texts of earlier runs stay as they were."""
     k = [Knob(f"a_mute_o{i}", f"Osc {i}", "oscillator", 0, 1, "mute", is_int=True, editable=False,
               targets=("loudness", "richness", "beating", "spread")) for i in (2, 3)]
     k.append(Knob("a_mute_noise", "Noise", "level", 0, 1, "mute", is_int=True, editable=False,
                   targets=("noisiness", "air", "brightness")))
+    k.append(Knob("a_polymode", "Voice mode", "oscillator", 0, len(PLAY_MODES) - 1, "play_mode", is_int=True,
+                  editable=False))
     for slot in FX_ADD_SLOTS:
         k.append(Knob(f"fx_{slot}_type", f"Insert {slot[1]} effect", "effects", 0, max(FX_TYPES), "fx_type",
                       is_int=True, editable=False, targets=_SPACE + _MOTION, xml=(f"fx{FX_SLOTS[slot]}_type",)))

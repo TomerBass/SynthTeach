@@ -98,7 +98,7 @@ def validate(pred: list[tuple[str, float]], st: PatchState) -> tuple[list[Change
         k = KNOBS.get(p)
         if k is None:
             return [], f"unknown knob {p}"
-        if not (k.lo - 1e-6 <= new <= k.hi + 1e-6):
+        if not (k.lo - 1e-6 <= new <= k.max_valid + 1e-6):
             return [], f"{p} out of range"
         if k.unit == "fx_type" and (round(new) not in FX_DEFAULT_TAGS or st.v(p) != 0):
             return [], f"{p}: can only add a delay, reverb, chorus, phaser or flanger to an empty slot"

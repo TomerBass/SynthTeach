@@ -200,6 +200,11 @@ def recipe_line(goal: str, expect_text: str, foundation: list[str]) -> str:
             f"What it should do to the sound: {expect_text}.{added}")
 
 
+def intent_line(goal: str) -> str:
+    """For layer / voice edits (layers.py): what the change is for, in plain words."""
+    return f"\n\nWhat this change is for: {goal}."
+
+
 RECIPE_STYLES = ("direct", "indirect", "complaint")  # no imagery (no checker keeps it on the recipe's meaning), no
 # comparison (it would compare to an unrelated genre from EXAMPLES); half the requests name the recipe's own style
 
