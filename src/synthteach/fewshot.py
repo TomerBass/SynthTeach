@@ -63,12 +63,22 @@ def prompt(rec: dict, scorer: Scorer, shots: list[dict]) -> str:
     return "\n\n".join(parts)
 
 
+SUBSET = OUT / "subset.json"  # the val keys of the first limited run, reused so later runs and scoring use the same items
+
+
 def subset(val: list[dict], limit: int) -> list[dict]:
-    """A fixed random subset (same for every mode and run), in val order; all of val if limit = 0."""
+    """A fixed random subset (same for every mode and run), in val order; all of val if limit = 0.
+    The first limited run saves its keys (SUBSET), so the subset stays put when the val set grows."""
+    if SUBSET.exists():
+        keys = set(json.loads(SUBSET.read_text()))
+        return [r for r in val if _key(r) in keys]
     if not limit or limit >= len(val):
         return val
     import random
-    return [val[i] for i in sorted(random.Random(0).sample(range(len(val)), limit))]
+    out = [val[i] for i in sorted(random.Random(0).sample(range(len(val)), limit))]
+    OUT.mkdir(parents=True, exist_ok=True)
+    SUBSET.write_text(json.dumps([_key(r) for r in out], indent=0))
+    return out
 
 
 class Retriever:
@@ -122,7 +132,8 @@ def score() -> None:
         if not path.exists():
             continue
         outs = json.loads(path.read_text())
-        idx = [i for i, r in enumerate(val) if _key(r) in outs]
+        keep = set(json.loads(SUBSET.read_text())) if SUBSET.exists() else None  # not the 10-item pilot's extras
+        idx = [i for i, r in enumerate(val) if _key(r) in outs and (keep is None or _key(r) in keep)]
         rows = []
         for i in idx:
             row = scorer.score(val[i], parse_units(outs[_key(val[i])]))
@@ -133,7 +144,7 @@ def score() -> None:
         line = (f"{m}-shot n={len(rows)}: request {pct('request'):.0f}% {_ci(rows)}  valid {pct('valid'):.0f}  "
                 f"knob {pct('knob'):.0f}  out>1 {100 * sum(len(r['pred']) > 1 for r in rows) / len(rows):.0f}%")
         for name, rr in ref.items():
-            if rr:
+            if rr and len(rr) == len(val):  # reference rows pair by position, so only rows of this same val set
                 line += f"  | vs {name}: {_ci(rows, [rr[i] for i in idx])}"
         lines.append(line)
     text = "\n".join(lines) + f"\nrenders: {scorer.renders} new"

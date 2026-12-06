@@ -26,6 +26,14 @@ QUEUE=(  # name | the run's original arguments (resuming needs the same patch se
   "val_v2|--n-patches 1000 --edits-per-patch 6 --mix v2 --split val --audio sample"
   "train_v2|--n-patches 2000 --edits-per-patch 6 --mix v2 --split train --audio sample"
 )
+# 2026-12-06 (Tomer): from Dec 9 (after learning test 5) the big-LLM baseline runs first: zero- and few-shot on a fixed
+# 100 val requests (synthteach.fewshot; one fixed model, Groq gpt-oss-120b, so the other providers stay for the lines);
+# a no-op once all 100 are answered. ~3 days of that model's quota.
+if [[ $(date +%F) > 2026-12-08 ]]; then
+  echo "$(date '+%F %T') few-shot baseline: running"
+  .venv/bin/python -u -m synthteach.fewshot run --mode both --limit 100 >> data/runs/fewshot.log 2>&1
+  echo "$(date '+%F %T') few-shot baseline: exit $? | $(grep -E '^(zero|few): ' data/runs/fewshot.log | tail -2 | tr '\n' ' ')"
+fi
 # 2026-12-05 (Tomer: "prioritize it"): the sound-reasoning lines (synthteach.reasoning) get the day's quota first;
 # 2026-12-05 (Tomer: "run all"): every train example (resumes; a no-op once done). Exit 3 = quota used up.
 echo "$(date '+%F %T') reasoning lines: labelling"

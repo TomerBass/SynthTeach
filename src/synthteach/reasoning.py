@@ -144,6 +144,18 @@ def judge(rec: dict, means: str, parts: str, changes_text: str) -> dict:
                 same_main_as_checker=mine == checker, checker_main=sorted(checker), edit=rec["edit_human"])
 
 
+# Order of the `all` run (2026-12-06, Tomer): lines first where the chain should help most -- tutorial recipe steps
+# (several knobs for one musical move), two-effect requests (two asks), then vague styles; plain "direct" and "named"
+# requests ("make it brighter", "more resonance") last. Within a group the learn_test train order is kept.
+VAGUE = ("imagery", "indirect", "complaint", "comparison")
+
+
+def by_priority(train: list[dict]) -> list[dict]:
+    rank = lambda r: (0 if r["_run"] == "train_recipe" else 1 if r["_run"] == "train_two" else
+                      2 if r.get("style") in VAGUE else 3)
+    return sorted(train, key=rank)  # stable
+
+
 def pilot_sample(train: list[dict], n: int = PILOT_N, seed: int = 0) -> list[dict]:
     """Mostly the weak spots: imagery, multi-part requests, rubber-like words; a few plain ones to compare."""
     rng = random.Random(seed)
@@ -296,7 +308,7 @@ def main(argv: list[str] | None = None) -> int:
     out_of_quota = False
     if a.mode != "report":
         train = split()[0]
-        recs = pilot_sample(train) if a.mode == "pilot" else train
+        recs = pilot_sample(train) if a.mode == "pilot" else by_priority(train)
         llm = L.LLM.from_env()
         if llm is None:
             print("no LLM configured (.env)")
