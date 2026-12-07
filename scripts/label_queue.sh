@@ -36,6 +36,9 @@ if [[ $(date +%F) > 2026-12-08 ]]; then
     "val_layer|--n-patches 60 --edits-per-patch 2 --mix layer --seed 6 --split val --audio sample"
     "train_cover|--n-patches 250 --edits-per-patch 4 --mix cover --seed 6 --split train --audio sample"
     "val_cover|--n-patches 60 --edits-per-patch 4 --mix cover --seed 6 --split val --audio sample"
+    # 2026-12-07 (Tomer: "Yes, macros next"): the patch designer's macros (edits.macro_edit)
+    "train_macro|--n-patches 900 --edits-per-patch 2 --mix macro --seed 7 --split train --audio sample"
+    "val_macro|--n-patches 200 --edits-per-patch 2 --mix macro --seed 7 --split val --audio sample"
   )
 fi
 

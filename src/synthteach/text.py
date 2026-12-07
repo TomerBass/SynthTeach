@@ -11,9 +11,10 @@ from __future__ import annotations
 
 import re
 
+from . import knobs as _knobs  # _knobs.MACROS read at call time
 from .knobs import (FILTER_CONFIGS, FILTER_TYPES, FX_KEY, FX_PARAMS, FX_SLOTS, FX_TYPES, KNOBS, LFO_SHAPES,
-                    LFO_SOURCES, MOD_TARGETS, OSC_PARAMS, OSC_TYPES, PLAY_MODES, SEND_LEVEL, SLOT_LABEL,
-                    UNISON_OSC_TYPES, WS_TYPES, PatchState, _hz, lfo_label, mod_knob, osc_knob)
+                    LFO_SOURCES, MACRO_SOURCE, MOD_TARGETS, OSC_PARAMS, OSC_TYPES, PLAY_MODES, SEND_LEVEL,
+                    SLOT_LABEL, UNISON_OSC_TYPES, WS_TYPES, PatchState, _hz, lfo_label, mod_knob, osc_knob)
 
 
 def _enum(names: list[str], v: float) -> str:
@@ -36,7 +37,7 @@ def patch_to_text(st: PatchState, fmt: str = "structured", with_name: bool = Fal
 def patch_to_flat(st: PatchState) -> str:
     lines = []
     for p, k in KNOBS.items():
-        if st.active.get(p):
+        if st.active.get(p) and (_knobs.MACROS or k.unit != "macro"):
             v = st.v(p)
             lines.append(f"{p} = {int(v)}" if k.is_int else f"{p} = {v:.3f}")
     return "\n".join(lines)
@@ -113,7 +114,16 @@ def patch_to_structured(st: PatchState, with_name: bool = False) -> str:
         targets = ", ".join(_route_text(m) for m in routes)
         L.append(f"{lfo_label(i)}: {_enum(LFO_SHAPES, st.v(f'a_lfo{i}_shape'))}, rate {_k(st, f'a_lfo{i}_rate')}, "
                  f"amount {_k(st, f'a_lfo{i}_magnitude')}{_lfo_extras(st, i)} -> {targets}")
-    other = [m for m in st.mods if m.source not in range(17, 29) and m.target in KNOBS]
+    if _knobs.MACROS:  # each routed macro: its name, position and what it moves
+        for i in range(1, 9):
+            routes = [m for m in st.mods if MACRO_SOURCE.get(m.source) == i]
+            if routes:
+                name = st.macros.get(i, ("", False))[0]
+                L.append(f"Macro {i}{f' {name!r}' if name else ''}: {_k(st, f'macro{i}')} -> "
+                         + ", ".join(f"{_fx_label(m.target, st) or _param_label(m.target)} ({m.depth:+.2f})"
+                                     for m in routes))
+    other = [m for m in st.mods if m.source not in range(17, 29) and m.target in KNOBS
+             and not (_knobs.MACROS and m.source in MACRO_SOURCE)]
     if other:
         L.append("Other modulation: " + ", ".join(
             f"{m.source_name} -> {_param_label(m.target)} ({m.depth:+.2f})" for m in other))
@@ -163,6 +173,18 @@ def effects_text(st: PatchState) -> list[str]:
             parts.append(f"send level {KNOBS[SEND_LEVEL[slot]].fmt(st.v(SEND_LEVEL[slot]))}")
         out.append(f"Effect ({SLOT_LABEL[slot[0]]} {slot[1]}): {FX_TYPES[t]}, " + ", ".join(parts))
     return out
+
+
+def _fx_label(p: str, st: PatchState) -> str | None:
+    """An effect setting as the XML names it (fx7_p10) -> e.g. "global 1 Distortion high cut" (with MACROS)."""
+    m = re.fullmatch(r"fx(\d+)_p(\d+)", p)
+    if not m:
+        return None
+    n, i = int(m.group(1)), int(m.group(2))
+    slot = next((s for s, x in FX_SLOTS.items() if x == n), None)
+    t = int(st.v(f"fx{n}_type"))
+    name = next((lab for _, idx, lab, *_ in FX_PARAMS.get(t, []) if idx[0] == i), f"setting {i}")
+    return f"{f'{SLOT_LABEL[slot[0]]} {slot[1]}' if slot else f'slot {n}'} {FX_TYPES.get(t, 'effect')} {name}"
 
 
 def _param_label(p: str) -> str:

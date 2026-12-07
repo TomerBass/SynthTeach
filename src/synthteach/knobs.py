@@ -14,6 +14,15 @@ from dataclasses import dataclass, field
 
 from .fxp import SurgePatch
 
+# 2026-12-07 (Tomer: "Yes, macros next"): the 8 macros become knobs (macro1..macro8: the macro's position, which
+# moves its routed targets by the depths the patch designer set; ~1/3 of patches route at least one, mostly named,
+# e.g. "Cutoff", "Reverb", "Vibrato"). Same day: the ring-mod level knobs never matched the XML names
+# (a_level_ring12, no underscore), so ring mod was never shown or edited. Macro knobs are always parsed and active
+# where routed (so macro edits can be rendered now); the patch text shows macros and ring mod, and ring-mod knobs
+# become active, only with this switch on: off until learning test 5 (2026-12-08) is exported, so that export and
+# the panel's adapter see the same patch text as before.
+MACROS = False
+
 # ---------------------------------------------------------------- enums (Surge XT 1.3.4)
 OSC_TYPES = ["Classic", "Sine", "Wavetable", "S&H Noise", "Audio In", "FM3", "FM2", "Window",
              "Modern", "String", "Twist", "Alias"]
@@ -76,6 +85,7 @@ FMT = {
     "st": lambda v: f"{v:+.1f} st",
     "cutoff": lambda v: f"{v:+.1f} st ({_hz(v)})",
     "pct": lambda v: f"{v * 100:.0f}%",
+    "macro": lambda v: f"{v * 100:.0f}%",  # a macro's position (bipolar macros go down to -100%)
     "pct_bi": lambda v: f"{v * 100:+.0f}%",
     "db": lambda v: f"{v:+.1f} dB",
     "amp": _db_amp,
@@ -341,9 +351,9 @@ def _extra_knobs() -> list[Knob]:
         Knob("a_fm_switch", "FM routing", "oscillator", 0, 3, "fm_routing", is_int=True, extra=True, targets=_FM),
         Knob("a_fm_depth", "FM depth", "oscillator", -48, 24, "db", extra=True, targets=_FM),
         Knob("a_level_ring_12", "Ring mod 1x2 level", "oscillator", 0, 1, "amp", extra=True,
-             targets=("richness", "noisiness", "harmslope", "fundamental")),
+             targets=("richness", "noisiness", "harmslope", "fundamental"), xml=("a_level_ring12",)),
         Knob("a_level_ring_23", "Ring mod 2x3 level", "oscillator", 0, 1, "amp", extra=True,
-             targets=("richness", "noisiness", "harmslope", "fundamental")),
+             targets=("richness", "noisiness", "harmslope", "fundamental"), xml=("a_level_ring23",)),
         Knob("a_noisecol", "Noise color", "oscillator", -1, 1, "pct_bi", extra=True, targets=("brightness", "air", "noisiness")),
         Knob("character", "Character", "oscillator", 0, 2, "character", is_int=True, extra=True,
              targets=("brightness", "tilt", "harmslope")),
@@ -506,10 +516,20 @@ def _foundation_knobs() -> list[Knob]:
     return k
 
 
+MACRO_SOURCE = {7 + i: i + 1 for i in range(8)}  # modulation source id -> macro number
+
+
+def _macro_knobs() -> list[Knob]:
+    """The 8 macros (see MACROS). The value is the macro's position: 0..1, or -1..1 for a bipolar macro. Not
+    editable (only macro edits, edits.macro_edit, pick them); active where the macro is routed to something."""
+    return [Knob(f"macro{i}", f"Macro {i}", "macro", -1, 1, "macro", editable=False) for i in range(1, 9)]
+
+
 KNOBS: dict[str, Knob] = _build_knobs()
 KNOBS.update({x.param: x for x in _extra_knobs()})
 KNOBS.update({x.param: x for x in _type_knobs()})
 KNOBS.update({x.param: x for x in _foundation_knobs()})
+KNOBS.update({x.param: x for x in _macro_knobs()})
 # type-specific oscillator knob -> (oscillator, type), e.g. a_osc1_classic_shape -> (1, 0)
 OSC_KNOB_TYPE = {osc_knob(i, t, key): (i, t) for i in (1, 2, 3) for t, plist in OSC_PARAMS.items()
                  for key, *_ in plist}
@@ -536,6 +556,7 @@ class PatchState:
     values: dict[str, float]                     # every plain numeric param in the XML
     mods: list[ModRoute]
     active: dict[str, bool] = field(default_factory=dict)  # per KNOBS entry
+    macros: dict[int, tuple[str, bool]] = field(default_factory=dict)  # macro number -> (name, bipolar)
 
     # convenience accessors
     def v(self, p: str, default: float = 0.0) -> float:
@@ -597,10 +618,23 @@ def parse_patch(patch: SurgePatch, category: str = "") -> PatchState:
         t = int(values.get(f"a_osc{i}_type", 0))
         for key, idx, *_ in OSC_PARAMS.get(t, []):
             values[osc_knob(i, t, key)] = values.get(f"a_osc{i}_param{idx}", 0.0)
+    macros = {}
+    cc = root.find("customcontroller")
+    for e in (cc if cc is not None else []):
+        i = int(e.get("i", -1)) + 1
+        if 1 <= i <= 8:
+            values[f"macro{i}"] = float(e.get("v", 0))
+            label = (e.get("label") or "").strip()
+            macros[i] = ("" if label in ("-", f"Macro {i}") else label, e.get("bipolar") == "1")
+    if MACROS:  # the ring-mod knobs' names (a_level_ring_12) differ from the XML's (a_level_ring12)
+        for r in ("12", "23"):
+            for p in ("level", "mute"):
+                if f"a_{p}_ring{r}" in values:
+                    values[f"a_{p}_ring_{r}"] = values[f"a_{p}_ring{r}"]
     meta = root.find("meta")
     st = PatchState(name=(meta.get("name") if meta is not None else None) or patch.name,
                     category=category or (meta.get("category", "") if meta is not None else ""),
-                    values=values, mods=mods)
+                    values=values, mods=mods, macros=macros)
     st.active = compute_active(st)
     return st
 
@@ -645,7 +679,12 @@ def compute_active(st: PatchState) -> dict[str, bool]:
             act[osc_knob(i, st.osc_type(i), key)] = st.osc_on(i)
     act["a_fm_switch"] = st.osc_on(1)  # osc 2/3 modulate osc 1 (2 > 1 ...) even at level 0
     act["a_fm_depth"] = st.osc_on(1) and int(st.v("a_fm_switch")) != 0
-    act["a_level_ring_12"] = act["a_level_ring_23"] = any_osc
+    for r in ("12", "23"):  # before MACROS: never active (the old name was never found in the XML)
+        act[f"a_level_ring_{r}"] = MACROS and any_osc and f"a_mute_ring{r}" in st.values \
+            and not st.v(f"a_mute_ring{r}")
+    routed = {MACRO_SOURCE[m.source] for m in st.mods if m.source in MACRO_SOURCE}
+    for i in range(1, 9):
+        act[f"macro{i}"] = i in routed
     act["a_noisecol"] = act["a_level_noise"]
     act["character"] = any_osc
     act["a_lowcut"] = any_osc and not st.v("a_lowcut.off")

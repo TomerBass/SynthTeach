@@ -17,6 +17,7 @@ Sources:
     unroute remove modulation: the amount of every routed LFO (or of one) to 0 (--mix cover)
     volume  amp level up or down 3 / 6 / 9 dB: a plain volume change, kept on loudness alone (--mix cover)
     layer / voice  a note joining after a delay, or Poly <-> Mono (layers.py, --mix layer; made by the pipeline)
+    macro   one routed macro (the patch designer's own control) moved up or down (--mix macro)
 v3 (default for new runs, 2026-11-23) adds ~235 knobs (Knob.extra): each oscillator type's shape settings, FM and
 ring mod, low cut / filter feedback / balance / pre-filter gain, noise color, character, stereo width, envelope
 curves and modes, LFO envelopes / deform / phase / polarity and the scene LFOs; and blocks osc, fm, filter_extra,
@@ -78,6 +79,8 @@ class Edit:
                 patch = switch_osc_type(patch, int(c.param[5]), int(round(c.new)))
             elif k is not None and k.route:  # modulation depth
                 patch = patch.set_route(k.route[1], k.route[0], c.new)
+            elif unit(c) == "macro":
+                patch = patch.set_macro(int(c.param[5:]), c.new)
             else:  # effect knobs may set several XML params (e.g. delay time left + right)
                 for x in (k.xml_params if k else (c.param,)):
                     patch = patch.set(x, c.new)
@@ -287,6 +290,31 @@ def volume_edit(st: PatchState, rng: random.Random) -> Edit:
     if new > 6.0:
         new = old - step
     return Edit((Change("a_vca_level", old, new),), "volume", "level", {3.0: "small", 6.0: "medium"}.get(step, "large"))
+
+
+MACRO_KNOBS = [f"macro{i}" for i in range(1, 9)]
+
+
+def macro_edit(st: PatchState, rng: random.Random) -> Edit | None:
+    """One routed macro moved by small / medium / large (10 / 25 / 50% of its range: 0..1, or -1..1 if bipolar),
+    up or down (2026-12-07, Tomer: "Yes, macros next"). A macro moves what the patch designer routed to it, by the
+    depths they chose: often several knobs together, and its name (shown with knobs.MACROS) often says what it does."""
+    active = [p for p in MACRO_KNOBS if st.active.get(p)]
+    if not active:
+        return None
+    for _ in range(20):
+        p = rng.choice(active)
+        bipolar = st.macros.get(int(p[5:]), ("", False))[1]
+        lo, hi = (-1.0, 1.0) if bipolar else (0.0, 1.0)
+        amt = rng.choice(list(AMOUNTS))
+        step, sign, old = AMOUNTS[amt] * (hi - lo), rng.choice((1, -1)), st.v(p)
+        new = old + sign * step
+        if not lo <= new <= hi:  # would leave the range: go the other way
+            new = old - sign * step
+        new = min(max(new, lo), hi)
+        if abs(new - old) >= 0.5 * step:
+            return Edit((Change(p, old, new),), "macro", "macro", amt)
+    return None
 
 
 # ---------------------------------------------------------------- module transplant
@@ -665,6 +693,8 @@ MIXES: dict[str, dict[str, float]] = {
     "v4": {"transplant": 0.65, "pair": 0.1, "lfo": 0.05},   # v3 + the type switches among the transplant blocks
     # 2026-12-06: knobs no train example had changed, and removing modulation (Tomer's panel tests)
     "cover": {"cover": 0.5, "unroute": 0.2, "volume": 0.1},
+    # 2026-12-07: moving a routed macro (the pipeline skips patches without one)
+    "macro": {"macro": 1.0},
 }
 # Per-mix options: `extra` lets random / pair / transplant edits use the v3 knobs; `kinds` = transplant blocks.
 MIX_OPTIONS: dict[str, dict] = {"v3": {"extra": True, "kinds": ALL_KINDS}, "cover": {"extra": True},
@@ -687,7 +717,8 @@ def make_edits(st: PatchState, pool: list[PatchState], rng: random.Random, n: in
               "types": (lambda: bool(pool), lambda: transplant_edit(st, pool, rng, module=TYPE_KINDS)),
               "cover": (lambda: True, lambda: cover_edit(st, rng)),
               "unroute": (lambda: True, lambda: unroute_edit(st, rng)),
-              "volume": (lambda: True, lambda: volume_edit(st, rng))}
+              "volume": (lambda: True, lambda: volume_edit(st, rng)),
+              "macro": (lambda: True, lambda: macro_edit(st, rng))}
     edits: list[Edit] = []
     seen: set[tuple] = set()
     for _ in range(n * 10):

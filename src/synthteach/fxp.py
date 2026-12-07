@@ -104,6 +104,13 @@ class SurgePatch:
         xml = self.xml[:m.start()] + m.group(1) + v + m.group(4) + self.xml[m.end():]
         return self._replace(xml=xml)
 
+    def set_macro(self, i: int, value: float) -> "SurgePatch":
+        """Set macro i's (1..8) position: the v attribute of its <customcontroller> entry."""
+        pat = rf'(<entry i="{i - 1}"[^>]*?\sv=")[^"]*(")'
+        if re.search(pat, self.xml) is None:
+            raise KeyError(f"macro {i} not in patch {self.name!r}")
+        return self._replace(xml=re.sub(pat, lambda m: f"{m.group(1)}{value:.6f}{m.group(2)}", self.xml, count=1))
+
     def set_route(self, target: str, source: int, depth: float) -> "SurgePatch":
         """Set the depth of the routing source -> target (added if missing), e.g. LFO 1 (17) -> a_filter1_cutoff.
         Depth is in the target parameter's own unit (semitones for cutoff/pitch, 0..1 for levels)."""

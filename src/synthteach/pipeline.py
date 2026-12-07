@@ -25,6 +25,7 @@ feature did (no full feature match needed: style words have no feature). Train /
 --mix layer (2026-12-07, layers.py): a second note joining after a delay, and voice mode Poly <-> Mono (rendered on a
 two-note chord). Labelled like recipe steps, from the edit's intent; kept = its own audio check passed (features
 can't tell "a note joins later" or "two notes at once"), then dropped only if the request asks for the opposite.
+--mix macro (2026-12-07): one routed macro moved (edits.macro_edit); patches without a routed macro are skipped.
 """
 from __future__ import annotations
 
@@ -45,7 +46,7 @@ from . import recipes as R
 from .catalog import PatchEntry, list_patches
 from .patch_table import canonical_patch, load_state
 from .cochange import MOVES_FILE, RANGES_FILE, load_block_stats, load_moves, load_ranges
-from .edits import MIXES, make_edits
+from .edits import MACRO_KNOBS, MIXES, make_edits
 from .features import (FEATURES, MIN_STRENGTH, audible, delta, describe, features, noise_thresholds, strength,
                        too_quiet)
 from .recipes import expected_moved
@@ -509,6 +510,9 @@ def run(args: argparse.Namespace) -> None:
         print(f"\n== [{n_done}/{len(todo)}] {entry.name} ({entry.category}, {entry.author}, split={entry.split})")
         if st.uses_scene_b:
             print("   skipped: uses scene B")
+            continue
+        if mix == "macro" and not any(st.active.get(p) for p in MACRO_KNOBS):
+            print("   skipped: no routed macro")
             continue
         before = r.render(canon)
         f0 = features(before, cfg)
