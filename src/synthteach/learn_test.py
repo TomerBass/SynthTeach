@@ -49,8 +49,10 @@ OUT = Path("data/learn_test")
 # *_two (2026-11-30): two-effect requests (two_effect.py), from test 4; val_two is reported as its own column
 # train_recipe (2026-12-03): tutorial recipe steps (recipes.py), train only; kept by the recipe's words, so the
 # checker's "match" is not required for them (see load_examples)
+# train_layer / train_cover (2026-12-07, labelled from Dec 9): a delayed layer or Poly<->Mono voice mode (layers.py),
+# and common knobs never trained before (LFO amount -> 0, volume); from test 6, train only (val stays test 5's 660)
 TRAIN_RUNS = ["train_v1", "pilot_v3", "pilot_v4", "train_v2", "train_drive", "train_v3", "train_types", "train_two",
-              "train_recipe"]
+              "train_recipe", "train_layer", "train_cover"]
 VAL_RUNS = ["val_v1", "val_v2", "val_v3", "val_types", "val_two"]
 # Test 2 (2026-11-26): do the new train labels help? (train_v3 = v3 mix, mostly transplant edits like val; test 1 had
 # 61% multi-knob train edits but only 11 transplants vs 43/90 in val, and still output 1 knob almost always.) The train order puts the examples
@@ -77,11 +79,13 @@ DROP_DEAD = True
 # reasoning.py): two runs on the same train examples, the ones that have a usable line so far (they go first in the
 # train order): "units" (edit + explanation, as before) and "lines" (the line "Means: ... / Parts: ...", then the
 # same edit + explanation). Same val; scored the same way (parse_units skips the line).
-REASONING_ARM = True
+# Test 6 (2026-12-10): one run, units only, on every train example (no reasoning lines needed), same 660 val:
+# a third point on the units learning curve (test-5 preview n=659, test 5 n=1761).
+REASONING_ARM = False
 # 2026-12-06: targets name LFO settings by the numbers the patch text shows (lfo1_rate = LFO 1; knobs.model_name)
 # instead of the XML's 0-based a_lfo0_rate. Off until learning test 5 (Dec 8) is exported, so it runs on the same
 # data as its Dec 6 preview; parse_units reads both forms either way.
-MODEL_LFO_NAMES = False
+MODEL_LFO_NAMES = True  # on from test 6
 MODEL = "Qwen/Qwen2.5-1.5B-Instruct"
 SYSTEM = ("You edit Surge XT synth patches. Given a request and the current patch, reply with the knob changes, "
           "one per line as 'param: old -> new', then 'Explanation:' and two sentences on what changed and what "
@@ -89,10 +93,14 @@ SYSTEM = ("You edit Surge XT synth patches. Given a request and the current patc
 
 
 # ------------------------------------------------------------------ data
+OWN_RULE = ("recipe", "layer", "voice")  # = ("recipe",) + pipeline.INTENT_SOURCES
+
+
 def load_examples(runs: list[str]) -> list[dict]:
     """Like evaluate.load_examples, but skips a half-written last line (train_v2 is still being generated).
-    Kept examples whose request passed the checker ("match"); recipe examples by their own rule
-    (pipeline.recipe_verdict: the recipe's words, dropped only if a main ask moved the opposite way)."""
+    Kept examples whose request passed the checker ("match"); recipe, layer and voice examples by their own rule
+    (pipeline.recipe_verdict: the edit's words, dropped only if a main ask moved the opposite way; layer / voice
+    also need their own audio check, layers.py)."""
     out = []
     for run in runs:
         if not (RUNS / run / "examples.jsonl").exists():  # a listed run not generated yet
@@ -102,7 +110,7 @@ def load_examples(runs: list[str]) -> list[dict]:
                 r = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            if r.get("kept") and r.get("request") and (r.get("check") == "match" or r.get("source") == "recipe"):
+            if r.get("kept") and r.get("request") and (r.get("check") == "match" or r.get("source") in OWN_RULE):
                 r["_run"] = run
                 out.append(r)
     return out
