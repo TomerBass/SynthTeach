@@ -3,6 +3,7 @@
 Formats (see CLAUDE.md §3):
     "flat"        B: one line per active knob, raw XML name and value   (a_filter1_cutoff = -30.000)
     "structured"  C: grouped, human units, active parts only            (Filter 1: LP 12 dB, cutoff ...)
+                  off=True adds one last line naming the parts that are off but an edit can turn on (off_text)
 
 Edits are always written in the flat form so they can be parsed back exactly:
     a_filter1_cutoff: -30.000 -> -6.000
@@ -26,11 +27,11 @@ def _k(st: PatchState, p: str) -> str:
     return KNOBS[p].fmt(st.v(p))
 
 
-def patch_to_text(st: PatchState, fmt: str = "structured", with_name: bool = False) -> str:
+def patch_to_text(st: PatchState, fmt: str = "structured", with_name: bool = False, off: bool = False) -> str:
     if fmt == "flat":
         return patch_to_flat(st)
     if fmt == "structured":
-        return patch_to_structured(st, with_name)
+        return patch_to_structured(st, with_name, off)
     raise ValueError(f"unknown format {fmt!r}")
 
 
@@ -43,7 +44,7 @@ def patch_to_flat(st: PatchState) -> str:
     return "\n".join(lines)
 
 
-def patch_to_structured(st: PatchState, with_name: bool = False) -> str:
+def patch_to_structured(st: PatchState, with_name: bool = False, off: bool = False) -> str:
     """Patch names are left out by default: names like "Dark Pad" leak hints, and many are just noise."""
     L: list[str] = []
     if with_name:
@@ -129,7 +130,51 @@ def patch_to_structured(st: PatchState, with_name: bool = False) -> str:
             f"{m.source_name} -> {_param_label(m.target)} ({m.depth:+.2f})" for m in other))
     L.append(f"Amp level: {_k(st, 'a_vca_level')}, stereo width {_k(st, 'a_pan2')}")
     L += effects_text(st)
+    if off and (line := off_text(st)):
+        L.append(line)
     return "\n".join(L)
+
+
+def _runs(nums: list[int]) -> str:
+    """[1, 3, 4, 5, 6] -> "1, 3-6"."""
+    out, i = [], 0
+    while i < len(nums):
+        j = i
+        while j + 1 < len(nums) and nums[j + 1] == nums[j] + 1:
+            j += 1
+        out.append(f"{nums[i]}-{nums[j]}" if j > i + 1 else ", ".join(map(str, nums[i:j + 1])))
+        i = j + 1
+    return ", ".join(out)
+
+
+def off_text(st: PatchState) -> str:
+    """The parts the structured text leaves out because they are off, but an edit can turn on with a knob the
+    model may write (evaluate.validate): Surge's layout is the same in every patch, so with this line the model sees
+    the whole map, not just what is on. Left out: parts no knob can turn on (a muted osc 1: no mute knob; low cut,
+    already shown as "low cut off"; ring mod), scene LFOs (rarely used), and parts that are on but set to do nothing
+    (e.g. 1 unison voice), which the active lines already show.
+    "" when nothing is off."""
+    parts = []
+    for i in (1, 2, 3):  # its type is what will sound once it is on
+        muted = st.v(f"a_mute_o{i}") != 0
+        if not st.osc_on(i) and (not muted or f"a_mute_o{i}" in KNOBS):  # osc 1 has no mute knob
+            parts.append(f"Osc {i} ({_enum(OSC_TYPES, st.osc_type(i))}, {'muted' if muted else 'level 0'})")
+    if not st.active["a_level_noise"]:
+        parts.append("Noise")
+    if st.osc_on(1) and int(st.v("a_fm_switch")) == 0:
+        parts.append("FM")
+    parts += [f"Filter {f}" for f in (1, 2) if not st.filter_on(f)]
+    if int(st.v("a_ws_type")) == 0:
+        parts.append("Waveshaper")
+    if not st.active["a_env2_attack"] and (st.filter_on(1) or st.filter_on(2)):
+        parts.append("Filter envelope (env amount 0)")
+    free = [i + 1 for i in range(6) if not st.lfo_routes(i)]
+    if free:
+        parts.append(f"LFO {_runs(free)} (not routed)")
+    empty = [j for j in (1, 2, 3, 4) if int(st.v(f"fx_a{j}_type")) == 0]
+    if empty:
+        parts.append(f"Insert FX {_runs(empty)} (empty)")
+    return ("Off: " + ", ".join(parts)) if parts else ""
 
 
 def _lfo_extras(st: PatchState, i: int) -> str:
