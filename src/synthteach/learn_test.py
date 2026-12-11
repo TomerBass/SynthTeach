@@ -116,8 +116,9 @@ def load_examples(runs: list[str]) -> list[dict]:
     return out
 
 
-def edit_units(changes: list[dict]) -> str:
-    name = model_name if MODEL_LFO_NAMES else (lambda p: p)
+def edit_units(changes: list[dict], lfo_names: bool | None = None) -> str:
+    """lfo_names: LFO settings by the numbers the patch text shows (None = MODEL_LFO_NAMES)."""
+    name = model_name if (MODEL_LFO_NAMES if lfo_names is None else lfo_names) else (lambda p: p)
     return "\n".join(f"{name(c['param'])}: {KNOBS[c['param']].fmt(c['old'])} -> {KNOBS[c['param']].fmt(c['new'])}"
                       for c in changes)
 

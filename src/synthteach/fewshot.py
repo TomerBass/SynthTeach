@@ -1,4 +1,7 @@
-"""Zero-shot and few-shot large-LLM baselines (2026-11-29), scored like the LoRA model (learn_test val, same Scorer).
+"""Zero-shot and few-shot baselines without fine-tuning, scored like the LoRA model (learn_test val, same Scorer).
+
+Two models get the same prompts: a large LLM (2026-11-29, below) and the small model we fine-tune, untrained
+(2026-12-11, Qwen2.5-1.5B-Instruct: what does the fine-tuning add?).
 
 Same input as the LoRA model ("Request: ...\\n\\n" + patch text) and the same output format (units:
 "param: old -> new" lines). One fixed model (Groq openai/gpt-oss-120b, free tier) for every example, so the
@@ -11,21 +14,33 @@ LLM cache next time.
     PYTHONPATH=src .venv/bin/python -m synthteach.fewshot run [--mode zero|few|both] [--limit N]
     PYTHONPATH=src .venv/bin/python -m synthteach.fewshot score     # needs learn_test score rows for keyword/LoRA
 Output: data/fewshot/outputs_<mode>.json, rows_<mode>.jsonl, score.log
+
+Small model: every val request, on a free GPU (colab_generate.py), same greedy decoding as the LoRA model.
+    PYTHONPATH=src .venv/bin/python -m synthteach.fewshot export    # -> data/untrained/prompts.json.gz
+    (GPU: python colab_generate.py prompts.json.gz -> predictions_untrained.json)
+    PYTHONPATH=src .venv/bin/python -m synthteach.fewshot score-small <predictions_untrained.json>
+Output: data/untrained/rows_<run>.jsonl, score.log
 """
 from __future__ import annotations
 
 import argparse
+import gzip
 import json
+import re
 import time
 from pathlib import Path
 
 from .evaluate import Scorer
 from .knobs import KNOBS
-from .learn_test import OUT as LT, SYSTEM, _ci, _key, edit_units, ordered, parse_units, split
+from .knobs import internal_name
+from .learn_test import (MODEL, OUT as LT, SYSTEM, _UNIT_LINE, _ci, _key, edit_units, from_display, ordered, parse_units,
+                         split)
 from .llm import LLM, QuotaExhausted, load_env
 from .text import patch_to_text
 
 OUT = Path("data/fewshot")
+OUT_SMALL = Path("data/untrained")
+REFS = ("keyword_n_3169", "lora_units_n_3169", "lora_lines_n_1761")  # learn_test rows to compare with (same val)
 K = 3
 RULES = ("Use only parameter names from the list after the patch, e.g. a_filter1_cutoff. Write values "
          "in the same units the patch shows (st, Hz, ms, s, %, dB, voices, or the option name). Change only what the "
@@ -37,7 +52,9 @@ def _inp(rec: dict, scorer: Scorer) -> str:
 
 
 def _target(rec: dict) -> str:
-    return edit_units(ordered(rec))
+    # the glossary names LFO settings as the XML does (a_lfo0 = LFO 1), so the examples must too, whatever
+    # learn_test.MODEL_LFO_NAMES says
+    return edit_units(ordered(rec), lfo_names=False)
 
 
 PATTERNS = ("Also allowed although not listed: a_filter1_type / a_filter2_type (e.g. 'LP Legacy Ladder', 'HP 24 dB', "
@@ -121,35 +138,111 @@ def run(mode: str, limit: int) -> None:
         print(f"{m}: {len(outs)} of {len(val)} answered ({new} new) -> {path}")
 
 
+def _refs(val: list[dict]) -> dict[str, list[dict]]:
+    """learn_test rows that pair with val by position (rows of this same val set)."""
+    L = lambda p: [json.loads(l) for l in open(p)] if Path(p).exists() else []
+    ref = {n: L(LT / f"rows_{n}.jsonl") for n in REFS}
+    return {n: rr for n, rr in ref.items() if [f"{r['run']}/{r['id']}" for r in rr] == [_key(r) for r in val]}
+
+
+_LOOSE = re.compile(r"^\s*(?:[-*]\s*)?`?([a-z][a-z0-9]*_[a-z0-9_]+)`?\s*(->|:|=|\()\s*(.+?)\s*$", re.I)
+_STEP = re.compile(r"^([+-])\s+([\d.]+)")
+
+
+def parse_loose(text: str, st) -> list[tuple[str, float]]:
+    """parse_units, plus lines that name a knob and a new value but not the old one: 'knob -> new', 'knob: new',
+    'knob = new', 'knob (new)', 'knob -> knob new'; 'knob -> knob + 3 dB' is read as a step from the current value.
+    An untrained model often answers that way: clear enough to apply, so not counted as an empty answer.
+    A line that is not about a known knob is skipped unless it has the asked format."""
+    out = []
+    for line in text.split("Explanation:")[0].splitlines():
+        if _UNIT_LINE.match(line):
+            out += parse_units(line)
+            continue
+        m = _LOOSE.match(line)
+        p = internal_name(m.group(1)) if m else None
+        if p not in KNOBS:
+            continue
+        new = m.group(3).rstrip(")") if m.group(2) == "(" else m.group(3)
+        own = re.match(re.escape(m.group(1)) + r"\s*", new)
+        if own:
+            new = new[own.end():].strip()
+            new = new[1:-1] if new.startswith("(") and new.endswith(")") else new
+            step = _STEP.match(new)
+            if step:
+                out.append((p, st.v(p) + float(step.group(1) + step.group(2))))
+                continue
+        v = from_display(p, new) if new else None
+        if v is not None:
+            out.append((p, v))
+    return out
+
+
+def _rows(val: list[dict], outs: dict[str, str], scorer: Scorer) -> list[dict]:
+    rows = []
+    for r in val:
+        row = scorer.score(r, parse_loose(outs[_key(r)], scorer.patch(r)[1]))
+        row["output"] = outs[_key(r)]
+        rows.append(row)
+    return rows
+
+
+def _line(name: str, rows: list[dict], refs: dict[str, list[dict]]) -> str:
+    """refs: rows of the same items, in the same order."""
+    pct = lambda k, rr=rows: 100 * sum(bool(r[k]) for r in rr) / len(rr)
+    out = (f"{name} n={len(rows)}: request {pct('request'):.1f}% {_ci(rows)}  valid {pct('valid'):.0f}  "
+           f"knob {pct('knob'):.0f}  family {pct('family'):.0f}  "
+           f"out>1 {100 * sum(len(r['pred']) > 1 for r in rows) / len(rows):.0f}%")
+    return out + "".join(f"\n    minus {n} ({pct('request', rr):.1f}%): {_ci(rows, rr)}" for n, rr in refs.items())
+
+
+def _write(text: str, out: Path) -> None:
+    (out / "score.log").write_text(text + "\n")
+    print(text)
+
+
 def score() -> None:
-    train, val, _, _ = split()
-    scorer = Scorer()
-    L = lambda p: [json.loads(l) for l in open(p)] if Path(p).exists() else None
-    ref = {n: L(LT / f"rows_{n}.jsonl") for n in ("keyword_n_948", "lora_units_n_948")}
-    lines = []
+    _, val, _, _ = split()
+    scorer, ref, lines = Scorer(), _refs(val), []
+    keep = set(json.loads(SUBSET.read_text())) if SUBSET.exists() else None  # not the 10-item pilot's extras
     for m in ("zero", "few"):
         path = OUT / f"outputs_{m}.json"
         if not path.exists():
             continue
         outs = json.loads(path.read_text())
-        keep = set(json.loads(SUBSET.read_text())) if SUBSET.exists() else None  # not the 10-item pilot's extras
         idx = [i for i, r in enumerate(val) if _key(r) in outs and (keep is None or _key(r) in keep)]
-        rows = []
-        for i in idx:
-            row = scorer.score(val[i], parse_units(outs[_key(val[i])]))
-            row["output"] = outs[_key(val[i])]
-            rows.append(row)
+        rows = _rows([val[i] for i in idx], outs, scorer)
         (OUT / f"rows_{m}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
-        pct = lambda k: 100 * sum(bool(r[k]) for r in rows) / len(rows)
-        line = (f"{m}-shot n={len(rows)}: request {pct('request'):.0f}% {_ci(rows)}  valid {pct('valid'):.0f}  "
-                f"knob {pct('knob'):.0f}  out>1 {100 * sum(len(r['pred']) > 1 for r in rows) / len(rows):.0f}%")
-        for name, rr in ref.items():
-            if rr and len(rr) == len(val):  # reference rows pair by position, so only rows of this same val set
-                line += f"  | vs {name}: {_ci(rows, [rr[i] for i in idx])}"
-        lines.append(line)
-    text = "\n".join(lines) + f"\nrenders: {scorer.renders} new"
-    (OUT / "score.log").write_text(text + "\n")
-    print(text)
+        lines.append(_line(f"{m}-shot", rows, {n: [rr[i] for i in idx] for n, rr in ref.items()}))
+    _write("\n".join(lines) + f"\nrenders: {scorer.renders} new", OUT)
+
+
+def export(path: Path = OUT_SMALL / "prompts.json.gz") -> None:
+    """Every val request's zero- and few-shot prompt (the large LLM's prompts), for colab_generate.py."""
+    train, val, _, _ = split()
+    scorer, ret = Scorer(), Retriever(train)
+    runs = {"zero": {_key(r): prompt(r, scorer, []) for r in val},
+            "few": {_key(r): prompt(r, scorer, ret.top(r, K)) for r in val}}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(gzip.compress(json.dumps(dict(model=MODEL, prompts=runs)).encode()))
+    print(f"{len(val)} val requests x {list(runs)} (examples from {len(train)} train) -> {path} "
+          f"({path.stat().st_size / 1e6:.1f} MB)")
+
+
+def score_small(pred: Path) -> None:
+    """The untrained small model on all of val, and on the large LLM's fixed subset."""
+    _, val, _, _ = split()
+    scorer, ref, lines = Scorer(), _refs(val), []
+    keep = set(json.loads(SUBSET.read_text())) if SUBSET.exists() else set()
+    sub = [i for i, r in enumerate(val) if _key(r) in keep]
+    for name, run in json.loads(pred.read_text())["runs"].items():
+        rows = _rows(val, run["outputs"], scorer)
+        safe = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
+        (OUT_SMALL / f"rows_{safe}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+        lines.append(_line(name, rows, ref))
+        if sub:
+            lines.append(_line(f"{name}, large LLM's subset", [rows[i] for i in sub], {}))
+    _write("\n".join(lines) + f"\nrenders: {scorer.renders} new", OUT_SMALL)
 
 
 def main(argv=None) -> None:
@@ -159,8 +252,11 @@ def main(argv=None) -> None:
     r.add_argument("--mode", choices=["zero", "few", "both"], default="both")
     r.add_argument("--limit", type=int, default=0)
     sub.add_parser("score")
+    sub.add_parser("export")
+    sub.add_parser("score-small").add_argument("predictions", type=Path)
     a = ap.parse_args(argv)
-    run(a.mode, a.limit) if a.cmd == "run" else score()
+    {"run": lambda: run(a.mode, a.limit), "score": score, "export": export,
+     "score-small": lambda: score_small(a.predictions)}[a.cmd]()
 
 
 if __name__ == "__main__":
